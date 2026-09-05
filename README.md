@@ -24,6 +24,12 @@ entirely in your browser tab):
 - `legacy/` — the original Python implementation, kept for reference
 - [MECHANICAL.md](MECHANICAL.md) — how the mechanical strength calculation
   sizes the airfoil thickness (the `--mech-thickness` design option)
+- [BEM.md](BEM.md) — the blade-element momentum method (the classic
+  `--bem` design path): annulus momentum balance, the Prandtl loss
+  factor, and the per-station optimizer
+- [LIFTING_LINE.md](LIFTING_LINE.md) — the coupled lifting-line / vortex
+  method (the `--lifting-line` design path): trailed-wake induction, the
+  pitch-resolved hover wake model, and the circulation solver
 
 ## Building
 
@@ -78,8 +84,9 @@ per-station section list).
 - `--step-file <path>` overrides the output STEP file name.
 - `--lifting-line [--ar N]` selects the coupled lifting-line / vortex design
   (spanwise-induced losses from the trailed wake instead of the empirical
-  tip-loss factor; `--ar` targets a minimum blade aspect ratio). Technique
-  described in detail in [proply-rs/README.md](proply-rs/README.md).
+  tip-loss factor; `--ar` targets a minimum blade aspect ratio). The method
+  is documented in [LIFTING_LINE.md](LIFTING_LINE.md) (summary in
+  [proply-rs/README.md](proply-rs/README.md)).
 - `--mech-thickness` sizes the airfoil thickness mechanically instead of
   with the geometric power law: the blade is treated as a cantilever beam
   anchored at the hub, and the thickness is chosen so the tip deflection
