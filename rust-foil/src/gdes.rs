@@ -43,10 +43,11 @@ pub fn abcopy(xf: &mut Xfoil, lconf: bool) {
         xf.lflap = true;
     }
 
-    // strip out doubled points
+    // strip out doubled points (only among the nodes still in use: the slot
+    // after them holds a stale copy of the last one)
     let mut i = 1usize;
     loop {
-        if xf.x[i - 1] == xf.x[i] && xf.y[i - 1] == xf.y[i] {
+        if i < xf.n && xf.x[i - 1] == xf.x[i] && xf.y[i - 1] == xf.y[i] {
             for j in i..xf.n - 1 {
                 xf.x[j] = xf.x[j + 1];
                 xf.y[j] = xf.y[j + 1];
