@@ -156,7 +156,7 @@ sections:
 - r_m: 0.036
   r_over_R: 0.529412
   chord_m: 0.010484
-  twist_deg: 12.531269
+  twist_deg: 12.53127
   camber: 0.0
   thickness_m: 0.000721
   thickness_fraction: 0.06874
