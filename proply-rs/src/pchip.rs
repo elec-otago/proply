@@ -76,10 +76,7 @@ impl Pchip {
             return self.y[n - 1];
         }
         // Locate the segment (x is strictly increasing).
-        let mut i = 0;
-        while self.x[i + 1] < t {
-            i += 1;
-        }
+        let i = self.x.partition_point(|&x| x < t) - 1;
         let h = self.x[i + 1] - self.x[i];
         let s = (t - self.x[i]) / h;
         let h00 = 2.0 * s.powi(3) - 3.0 * s.powi(2) + 1.0;

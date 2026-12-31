@@ -15,8 +15,20 @@ fn d(v: f64) -> f64 {
     v
 }
 
+/// Keys that design files may carry but the design does not use: notes, and
+/// inputs of older formats.  Any other unknown key is an error, so a
+/// misspelled parameter cannot silently fall back to its default.
+const IGNORED_KEYS: [&str; 3] = ["comment", "exclude_zone", "thrust"];
+
+/// Fewest radial stations a design can use: the BEM path smooths the chord
+/// (plus three hub points) with an 11-point window.
+const MIN_STATIONS: usize = 8;
+
+/// Fewest chordwise loft points: the STEP profiles are cubic splines.
+const MIN_LOFT_POINTS: usize = 4;
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[allow(non_snake_case)] // field names match the JSON schema and the Python attributes
 pub struct DesignParameters {
     pub name: String,
@@ -207,7 +219,141 @@ impl DesignParameters {
 
     /// Parse from a JSON string, mirroring `from_json`.
     pub fn from_json(data: &str) -> Result<Self, String> {
-        serde_json::from_str(data).map_err(|e| format!("Invalid design parameters: {}", e))
+        let invalid = |e: serde_json::Error| format!("Invalid design parameters: {}", e);
+        let mut value: serde_json::Value = serde_json::from_str(data).map_err(invalid)?;
+        if let Some(map) = value.as_object_mut() {
+            for key in IGNORED_KEYS {
+                map.remove(key);
+            }
+        }
+        serde_json::from_value(value).map_err(invalid)
+    }
+
+    /// Check that the parameters describe a design that can be run, so bad
+    /// input is reported as a message naming the parameter instead of
+    /// panicking (or producing nonsense) deep inside the design loop.
+    /// Called by the shared pipeline, so the CLI and the browser build
+    /// apply the same rules; the CLI also calls it up front.
+    pub fn validate(&self) -> Result<(), String> {
+        fn check(ok: bool, message: impl FnOnce() -> String) -> Result<(), String> {
+            if ok {
+                Ok(())
+            } else {
+                Err(message())
+            }
+        }
+        let positive = |name: &str, v: f64| {
+            check(v.is_finite() && v > 0.0, || {
+                format!("{name} must be greater than zero (got {v})")
+            })
+        };
+        let not_negative = |name: &str, v: f64| {
+            check(v.is_finite() && v >= 0.0, || {
+                format!("{name} must not be negative (got {v})")
+            })
+        };
+
+        check(self.bem || self.lifting_line, || {
+            "select a design loop (`bem` or `lifting_line`)".into()
+        })?;
+        check(!(self.cst && self.arad), || {
+            "choose one foil family (naca, cst or arad)".into()
+        })?;
+
+        positive("radius", self.radius)?;
+        positive("hub_radius", self.hub_radius)?;
+        check(self.hub_radius < self.radius, || {
+            format!(
+                "hub_radius ({} m) must be smaller than radius ({} m)",
+                self.hub_radius, self.radius
+            )
+        })?;
+        positive("hub_depth", self.hub_depth)?;
+        not_negative("center_hole", self.center_hole())?;
+        check(self.center_hole() < self.hub_radius, || {
+            format!(
+                "center_hole ({} m) must be smaller than hub_radius ({} m)",
+                self.center_hole(),
+                self.hub_radius
+            )
+        })?;
+        positive("tip_chord", self.tip_chord)?;
+        not_negative("trailing_edge", self.trailing_edge)?;
+        not_negative("forward_airspeed", self.forward_airspeed)?;
+        check(self.scimitar_percent.is_finite(), || {
+            "scimitar_percent must be a finite number".into()
+        })?;
+        check(self.blades >= 1, || "blades must be at least 1".into())?;
+
+        check(self.n >= MIN_LOFT_POINTS, || {
+            format!("n must be at least {MIN_LOFT_POINTS} (got {})", self.n)
+        })?;
+        check(self.element_count >= 1, || {
+            "element_count must be at least 1".into()
+        })?;
+        let stations = self.radial_steps();
+        check(stations >= MIN_STATIONS, || {
+            format!(
+                "element_count {} gives only {stations} blade stations; at least {MIN_STATIONS} are needed",
+                self.element_count
+            )
+        })?;
+
+        if let Some(ar) = self.ar {
+            positive("ar", ar)?;
+        }
+        if let Some(m) = self.camber {
+            check((0.0..0.5).contains(&m), || {
+                format!("camber is a fraction of chord and must be in 0..0.5 (got {m})")
+            })?;
+        }
+        positive("modulus", self.modulus)?;
+        positive("deflection_fraction", self.deflection_fraction)?;
+        check((0.0..1.0).contains(&self.thickness_floor), || {
+            format!(
+                "thickness_floor is a fraction of chord and must be in 0..1 (got {})",
+                self.thickness_floor
+            )
+        })?;
+
+        match (self.motor_torque, self.motor_RPM) {
+            (Some(q), Some(rpm)) => {
+                positive("motor_torque", q)?;
+                positive("motor_RPM", rpm)?;
+            }
+            (None, None) => {
+                positive("motor_Kv", self.motor_Kv)?;
+                positive("motor_volts", self.motor_volts)?;
+                positive("motor_winding_resistance", self.motor_winding_resistance)?;
+                positive("motor_no_load_current", self.motor_no_load_current)?;
+                let (q, rpm, _) = self.motor_operating_point();
+                check(q > 0.0 && rpm > 0.0, || {
+                    format!(
+                        "the motor has no useful operating point ({q:.4} Nm at {rpm:.0} rpm): \
+                         check motor_volts, motor_no_load_current and motor_winding_resistance"
+                    )
+                })?;
+            }
+            _ => {
+                return Err(
+                    "motor_torque and motor_RPM must be given together (or neither, to use the \
+                     electric motor model)"
+                        .into(),
+                )
+            }
+        }
+        Ok(())
+    }
+
+    /// Span of one blade element (m).
+    pub fn element_width(&self) -> f64 {
+        (self.radius - self.hub_radius) / self.element_count as f64
+    }
+
+    /// Number of radial blade stations the design uses (see
+    /// [`DesignParameters::element_count`]).
+    pub fn radial_steps(&self) -> usize {
+        (self.radius / self.element_width()) as usize
     }
 
     /// Disc area (kept for parity with the Python `area()` method).
@@ -503,6 +649,46 @@ mod tests {
         assert_eq!(a.center_hole, b.center_hole);
         assert!((a.trailing_edge - b.trailing_edge).abs() < 1e-15);
         assert!((a.trailing_edge - 0.25).abs() < 1e-12, "bare mm field");
+    }
+
+    #[test]
+    fn misspelled_keys_are_rejected() {
+        let err = DesignParameters::from_json(r#"{"raduis": 0.1}"#).unwrap_err();
+        assert!(err.contains("raduis"), "{err}");
+        // Notes and legacy keys carried by existing design files still parse.
+        DesignParameters::from_json(r#"{"comment": "x", "exclude_zone": 1, "thrust": 2}"#).unwrap();
+    }
+
+    #[test]
+    fn validate_names_the_bad_parameter() {
+        let good = DesignParameters {
+            hub_depth: 0.003,
+            ..Default::default()
+        };
+        good.validate().unwrap();
+        type Edit = fn(&mut DesignParameters);
+        let cases: [(&str, Edit); 14] = [
+            ("element_count", |p| p.element_count = 0),
+            ("element_count", |p| p.element_count = 1),
+            ("n must", |p| p.n = 3),
+            ("blades", |p| p.blades = 0),
+            ("hub_radius", |p| p.hub_radius = 0.07),
+            ("hub_depth", |p| p.hub_depth = 0.0),
+            ("center_hole", |p| p.center_hole = Some(0.006)),
+            ("radius", |p| p.radius = f64::NAN),
+            ("motor_RPM", |p| p.motor_torque = Some(0.5)),
+            ("motor_torque", |p| p.motor_RPM = Some(1000.0)),
+            ("operating point", |p| p.motor_no_load_current = 1.0e3),
+            ("camber", |p| p.camber = Some(4.0)),
+            ("design loop", |p| p.bem = false),
+            ("foil family", |p| (p.cst, p.arad) = (true, true)),
+        ];
+        for (expected, edit) in cases {
+            let mut p = good.clone();
+            edit(&mut p);
+            let err = p.validate().expect_err(expected);
+            assert!(err.contains(expected), "expected {expected:?} in {err:?}");
+        }
     }
 
     #[test]

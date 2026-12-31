@@ -27,7 +27,7 @@
 
 use std::sync::OnceLock;
 
-use crate::foil::{max, min, rotate, Foil, FoilLike};
+use crate::foil::{max, min, polar_grid_thickness, rotate, Foil, FoilLike};
 use crate::pchip::Pchip;
 use crate::polyfit::{polyfit, polyval};
 
@@ -163,6 +163,22 @@ impl Arad {
         }
     }
 
+    /// Set the section thickness to `t` (fraction of chord).
+    pub fn set_thickness(&mut self, t: f64) {
+        let old = self.base.thickness;
+        self.base.set_design_thickness(t.clamp(0.0, 1.0));
+        self.follow_base(old);
+    }
+
+    /// Look the shape up again after `base` changed from thickness `t_old`.
+    fn follow_base(&mut self, t_old: f64) {
+        if self.base.thickness != t_old {
+            let base = self.base.clone();
+            *self = Arad::new(base.chord, base.thickness);
+            self.base = base;
+        }
+    }
+
     /// Max camber (fraction of chord) of this section: the peak of the mean
     /// line.  The ARA-D tables are inherently cambered; the design loop's
     /// camber setting does not move it.
@@ -174,16 +190,12 @@ impl Arad {
             .fold(f64::NEG_INFINITY, f64::max)
     }
 
-    /// Hash of the (unit-chord) shape: family tag, thickness and normalized
-    /// trailing edge, mirroring the Python `"ARAD_I %5.2f,%5.2f"`.
-    /// Chord-independent, so a chord scale change reuses the same cached
-    /// polar for the same Reynolds bucket; thickness is quantised at 0.01
-    /// exactly as in the Python.
+    /// Hash of the (unit-chord) shape: family tag and thickness, quantised
+    /// at 0.01 as in the Python (which also included the trailing edge; see
+    /// [`FoilLike::polar_section`]).  Chord-independent, so a chord scale
+    /// change reuses the same cached polar for the same Reynolds bucket.
     pub fn hash(&self) -> String {
-        format!(
-            "ARAD {:5.2},{:5.2}",
-            self.base.thickness, self.base.trailing_edge
-        )
+        format!("ARAD {:5.2}", polar_grid_thickness(self.base.thickness))
     }
 
     /// Shape points scaled by the chord: (xl, yl, xu, yu), lower and upper,
@@ -241,13 +253,20 @@ impl FoilLike for Arad {
         self.base.thickness
     }
     fn modify_chord(&mut self, c: f64) {
+        let t = self.base.thickness;
         self.base.modify_chord(c);
+        self.follow_base(t);
     }
     fn set_trailing_edge(&mut self, te: f64) {
+        let t = self.base.thickness;
         self.base.set_trailing_edge(te);
+        self.follow_base(t);
     }
     fn hash(&self) -> String {
         Arad::hash(self)
+    }
+    fn polar_section(&self) -> Self {
+        Arad::new(1.0, polar_grid_thickness(self.base.thickness))
     }
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         Arad::get_shape_points(self, n)
@@ -457,6 +476,6 @@ mod tests {
         assert_ne!(Arad::new(0.01, 0.15).hash(), a.hash());
         let mut c = Arad::new(0.01, 0.12);
         c.set_trailing_edge(0.0005);
-        assert_ne!(c.hash(), a.hash());
+        assert_eq!(c.hash(), a.hash(), "the TE gap is not part of the polar");
     }
 }

@@ -67,9 +67,10 @@ from the section's shape points):
   4-series), so the law sizes ~29% thicker sections than the rectangle
   model;
 - **camber raises `i_flat`** — a curved (cambered) section is stiffer
-  than a flat one, because its mean line carries area away from the
-  bending axis (`i_flat ≈ 0.62` at 2% camber, `≈ 1.35` at 6% camber, at
-  12–15% thickness), while `i_edge` barely moves.  This is the "a curved
+  than a flat one, because its mean line spreads area either side of the
+  bending axis, which passes through the section's centroid (at 12%
+  thickness `i_flat ≈ 0.49` with 2% camber, `≈ 0.59` with 6%; more for
+  thinner sections), while `i_edge` barely moves.  This is the "a curved
   blade is stiffer than a flat one" part of the question, quantified.
 
 Because the chord is typically much longer than the thickness, the
@@ -143,11 +144,10 @@ requires, so the realized deflection is *at most* the allowed one.
   the bending (`i_edge·c³ t·sin²θ / 12` — a section's total z-extent is
   `c·sin θ + t·cos θ`; at high twist it tends to the chord).
 - **Cambered (curved) sections are stiffer than flat ones.**  The law
-  sizes with the real section's inertia about the chord line
-  (`i_flat`), and camber raises it: 2% camber at 12% thickness gives
-  `i_flat ≈ 0.62` (≈ 10% thinner than the symmetric section), 6% camber
-  at 15% gives `≈ 1.35` (≈ 30% thinner).  On the example below, adding
-  6% camber drops the whole inboard section to the `thickness_floor`.
+  sizes with the real section's inertia about its centroid (`i_flat`),
+  and camber raises it: at 12% thickness 2% camber gives `i_flat ≈ 0.49`
+  (≈ 1% thinner than the symmetric section), 6% camber `≈ 0.59` (≈ 7%
+  thinner).
 - **The tip section is a floor decision.**  The tip carries almost no
   moment, so its thickness is whatever the floor is — the law never
   sizes a useful tip from the load alone.  Raise `thickness_floor` for a
@@ -163,14 +163,21 @@ requires, so the realized deflection is *at most* the allowed one.
   only ≈ 2.5 mm under the same beam model — its root `t/c ≈ 0.71`
   overshoots the stiffness budget: it buys far more stiffness than the
   deflection limit needs, at roughly four times the root thickness.)
-- **The section `t/c` flows into the aerodynamics.**  The sized absolute
-  thickness is divided by the design's own chord (the law is stored as a
-  radius → `t/c` curve, so the sized section scales exactly with the
-  final chord), the station foils are built at that `t/c` — NACA
-  4-series and CST set it directly, ARA-D interpolates its tables — and
-  the airfoil polars are re-simulated for the new sections.  The design
-  is then re-run on the sized law, so the reported torque, thrust and
+- **The stiffness flows into the aerodynamics.**  The design is re-run
+  after the sizing and picks new chords, so what is carried over is the
+  bending inertia each radius needs (`StiffnessLaw`), not a thickness.
+  Every chord the design tries gets the `t/c` that provides it: a
+  narrower section must be thicker, and pays for it in drag.  A chord too
+  narrow even at `t/c = 1` is widened.  The station foils are built at
+  that `t/c` — NACA 4-series and CST set it directly, ARA-D interpolates
+  its tables — with their own polars, so the reported torque, thrust and
   geometry all belong to the mechanically sized blade.
+- **The reported deflection is the finished blade's.**  The re-run has
+  its own loads and twist, so `tip_deflection_mm` is computed from the
+  final chords, thicknesses, twist and thrust.  The law is sized to 95% of
+  the limit; if the finished blade still exceeds it, it is sized again on
+  that blade (up to 5 rounds), and after that the summary carries a
+  warning.
 
 ## Using it
 
@@ -234,15 +241,15 @@ the local twist that enters the sizing:
  0.0680      4.4          4.3       0.26     0.060  (floor)
 ```
 
+(An example from before the 2026-12-31 changes to the load, the inertia axis
+and the sizing margin; current designs come out slightly thicker.)
+
 Sized with the **real NACA sections** (`i_flat ≈ 0.47`, camber 0): the
 sections are ≈ 29% thicker than the rectangle model everywhere, the root
 — the highest moment, still carrying the twist and camber geometry — is
 `t/c ≈ 0.17` (versus 0.71 by the geometric law and 0.08 by the
 rectangle-based law), and the deflection closes at 3.38 mm of the
-3.40 mm allowed.  Adding 6% camber (`--camber 0.06`) shows the stiffness
-of the curved section: `i_flat` jumps to ≈ 1.35 and the whole inboard
-blade sizes down onto the `thickness_floor` (root `t/c` 0.06, predicted
-deflection 2.77 mm).  A lifting-line design of the same prop sizes on
+3.40 mm allowed.  A lifting-line design of the same prop sizes on
 the same law.
 
 ## Assumptions and limitations

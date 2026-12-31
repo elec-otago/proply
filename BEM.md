@@ -22,12 +22,14 @@ is the operating state of the element:
   factor (no trailed vortex system is computed);
 - airfoil polars (`cl(α, Re)`, `cd(α, Re)`) come from simulated XFOIL
   sweeps (rust-foil), cached per (foil, Reynolds) bucket — see
-  `proply-rs/src/simulator.rs`.  Sweeps run −20°…+20° (41 points) on a
-  log-spaced Reynolds grid (30k … 2M), each fitted with a degree-9
-  polynomial in α (radians); lookups blend the fits across Reynolds
-  buckets, with an analytic flat-plate fallback blend below Re ≈ 10k and
+  `proply-rs/src/simulator.rs`.  Sweeps run −20°…+20° (0.5° steps) on a
+  log-spaced Reynolds grid (30k … 2M), interpolated in α with a
+  shape-preserving cubic (PCHIP); sweeps with a hole wider than 3° in the
+  −4°…10° working range are rejected.  Lookups blend across Reynolds
+  buckets, with an analytic fallback (flat plate plus the
+  thickness drag of a separated section) for failed sweeps and below Re ≈ 10k and
   Ncrit 5 for the noisy low-Re buckets (Re ≤ 1e5).  `plate_mode` replaces
-  the polars with the analytic `cl = 2πα`, `cd = 1.28 sin α` (tests).
+  the polars with the analytic `cl = 2πα`, `cd = 1.28 |sin α|` (tests).
 
 ## 2. Geometry and the annulus
 

@@ -11,13 +11,34 @@
 
 pub use crate::arad::Arad;
 
+/// Kinematic viscosity of air (m^2/s, 20 °C).
+pub const NU_AIR: f64 = 15.11e-6;
+
+/// Round a shape fraction to the 0.01 grid the NACA and ARA-D polars are
+/// keyed on.
+pub(crate) fn polar_grid(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// [`polar_grid`] for a thickness, at least 1%: a zero-thickness section
+/// cannot be simulated.
+pub(crate) fn polar_grid_thickness(t: f64) -> f64 {
+    polar_grid(t).max(0.01)
+}
+
 /// A foil: chord (m), thickness (fraction of chord) and trailing-edge gap
-/// (fraction of chord).
+/// (fraction of the *current* chord; the gap itself is a fixed length, see
+/// [`Foil::set_trailing_edge`]).  The thickness is never less than the gap
+/// (see [`Foil::fit_thickness`]).
 #[derive(Debug, Clone)]
 pub struct Foil {
     pub chord: f64,
     pub thickness: f64,
     pub trailing_edge: f64,
+    /// The trailing-edge gap as a length (m).
+    te_length: f64,
+    /// The thickness asked for, before the gap's minimum.
+    design_thickness: f64,
 }
 
 impl Foil {
@@ -26,21 +47,52 @@ impl Foil {
             chord,
             thickness,
             trailing_edge: 0.0,
+            te_length: 0.0,
+            design_thickness: thickness,
         }
     }
 
+    /// Change the chord.  The thickness fraction is kept, unless the section
+    /// becomes thinner than its trailing edge; the trailing-edge gap keeps
+    /// its *length* (it is a manufacturing dimension).
     pub fn modify_chord(&mut self, c: f64) {
         self.chord = c;
+        self.set_trailing_edge(self.te_length);
     }
 
-    /// Set the trailing-edge gap from a length in metres (stored normalized).
+    /// Set the trailing-edge gap from a length in metres.  The length holds
+    /// through later chord changes.
     pub fn set_trailing_edge(&mut self, te: f64) {
-        self.trailing_edge = te / self.chord;
+        self.te_length = te;
+        self.trailing_edge = if self.chord > 0.0 { te / self.chord } else { 0.0 };
+        self.fit_thickness();
     }
 
-    /// Reynolds number at velocity `v`.
+    /// Set the thickness (fraction of chord), subject to the gap's minimum.
+    pub(crate) fn set_design_thickness(&mut self, t: f64) {
+        self.design_thickness = t;
+        self.fit_thickness();
+    }
+
+    /// Thicken a section that is thinner than its trailing-edge gap: the gap
+    /// is the thinnest edge that can be made, so nothing ahead of it may be
+    /// thinner.  The minimum is rounded up to the 0.01 polar grid, so that a
+    /// design loop trying many chords does not need a new polar for each.
+    fn fit_thickness(&mut self) {
+        self.thickness = if self.trailing_edge > self.design_thickness {
+            ((self.trailing_edge * 100.0 - 1.0e-9).ceil() / 100.0)
+                .min(1.0)
+                .max(self.design_thickness)
+        } else {
+            self.design_thickness
+        };
+    }
+
+    /// Reynolds number at velocity `v`: `v c / nu`.  (The Python multiplied
+    /// by the density as well, although its viscosity is the kinematic one
+    /// — a 22.5% overestimate.)
     pub fn reynolds(&self, v: f64) -> f64 {
-        1.225 * v * self.chord / 15.11e-6
+        v * self.chord / NU_AIR
     }
 
     /// Mach number at velocity `v` (speed of sound 330 m/s, as in the Python).
@@ -151,19 +203,20 @@ impl std::fmt::Display for Foil {
 /// Bending-inertia shape factors of a section relative to its enclosing
 /// rectangle, used by the mechanical-thickness law ([`crate::thickness`]).
 ///
-/// `i_flat` is the section's second moment of area about the **chord
-/// line** (the standard airfoil property — a cambered, curved section is
-/// stiffer than a flat one because the mean line carries material away
-/// from the bending axis), divided by the rectangle `c·t³/12`.  `i_edge`
+/// `i_flat` is the section's second moment of area about the axis through
+/// its **centroid** parallel to the chord line — the axis a beam bends
+/// about — divided by the rectangle `c·t³/12`.  Camber raises it, because
+/// the curved mean line spreads material either side of that axis; the
+/// centroid's own offset from the chord line adds no stiffness.  `i_edge`
 /// is the moment about the thickness axis through the area centroid,
 /// divided by `t·c³/12` (camber leaves this one almost unchanged).  Real
 /// sections are roughly half as stiff as their enclosing rectangle even
 /// symmetric (`i ≈ 0.45–0.55` for the NACA 4-series), and camber raises
-/// the flatwise factor (≈ 0.62 at 2% camber, ≈ 1.3 at 6% camber of
-/// chord).
+/// the flatwise factor, the more so the thinner the section (at 12%
+/// thickness ≈ 0.49 with 2% camber, ≈ 0.59 with 6%).
 #[derive(Debug, Clone, Copy)]
 pub struct SectionShape {
-    /// I about the chord line, relative to `c·t³/12`.
+    /// I about the centroid, parallel to the chord line, relative to `c·t³/12`.
     pub i_flat: f64,
     /// I about the thickness axis, relative to `t·c³/12`.
     pub i_edge: f64,
@@ -186,7 +239,20 @@ pub trait FoilLike {
     fn thickness(&self) -> f64;
     fn modify_chord(&mut self, c: f64);
     fn set_trailing_edge(&mut self, te: f64);
+    /// Identifies the section [`FoilLike::polar_section`] returns: the polar
+    /// cache key.  Independent of the chord and of the trailing-edge gap.
     fn hash(&self) -> String;
+    /// The section whose polar stands for this foil: every foil with the
+    /// same [`FoilLike::hash`] returns the same shape, so a cached polar
+    /// does not depend on which of them was simulated first.  The
+    /// trailing-edge gap is left out (the polar is computed with a closed
+    /// trailing edge anyway, and the gap/chord ratio changes with chord).
+    /// Always at unit chord: XFOIL normalizes the section itself, but the
+    /// rounding left by the caller's chord is enough to change which points
+    /// of a marginal sweep converge.
+    fn polar_section(&self) -> Self
+    where
+        Self: Sized;
     /// Shape points scaled by the chord: (xl, yl, xu, yu), lower and upper,
     /// each running LE -> TE.
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
@@ -196,12 +262,12 @@ pub trait FoilLike {
     fn reynolds(&self, v: f64) -> f64;
     fn mach(&self, v: f64) -> f64;
 
-    /// Bending-inertia shape factors about the chord line and the
-    /// thickness axis, relative to the enclosing rectangle (see
+    /// Bending-inertia shape factors about the centroidal chordwise and
+    /// thickness axes, relative to the enclosing rectangle (see
     /// [`SectionShape`]).  Computed from the shape points, so every family
     /// (NACA 4-series, CST, ARA-D) gets its own numbers — and a cambered
     /// (curved) section is genuinely stiffer than a flat one, because the
-    /// mean line carries area away from the chord line.
+    /// curved mean line spreads area either side of the centroid.
     fn section_shape_factors(&self, n: usize) -> SectionShape {
         let (xl, yl, xu, yu) = self.get_shape_points(n);
         if n < 2 {
@@ -211,8 +277,8 @@ pub trait FoilLike {
         // surface back TE -> LE.  Polygon mass moments (shoelace): the
         // signed per-edge cross products carry the winding, so the
         // results are consistent and only need an absolute value at the
-        // end.  `i_chord` is the moment about the chord line (y = 0, the
-        // flatwise/stiffness property — camber raises it); `i_thick` is
+        // end.  `i_chord` starts as the moment about the chord line (y = 0)
+        // and is moved to the centroid below; `i_thick` is
         // the moment about the thickness axis through the area centroid
         // (edgewise bending, unaffected by camber).
         let m = 2 * n;
@@ -225,6 +291,7 @@ pub trait FoilLike {
         };
         let mut area = 0.0;
         let mut cx_sum = 0.0;
+        let mut cy_sum = 0.0;
         let mut i_chord = 0.0;
         let mut i_thick = 0.0;
         for k in 0..m {
@@ -233,6 +300,7 @@ pub trait FoilLike {
             let cross = x1 * y2 - x2 * y1;
             area += 0.5 * cross;
             cx_sum += (x1 + x2) * cross;
+            cy_sum += (y1 + y2) * cross;
             i_chord += (y1 * y1 + y1 * y2 + y2 * y2) * cross / 12.0;
             i_thick += (x1 * x1 + x1 * x2 + x2 * x2) * cross / 12.0;
         }
@@ -242,8 +310,10 @@ pub trait FoilLike {
         }
         let cx = (cx_sum / (6.0 * area)).clamp(0.0, c);
         let i_thick_c = (i_thick - area * cx * cx).abs();
+        let cy = cy_sum / (6.0 * area);
+        let i_flat_c = (i_chord - area * cy * cy).abs();
         SectionShape {
-            i_flat: (12.0 * i_chord.abs() / (c * t * t * t)).max(1.0e-6),
+            i_flat: (12.0 * i_flat_c / (c * t * t * t)).max(1.0e-6),
             i_edge: (12.0 * i_thick_c / (t * c * c * c)).max(1.0e-6),
         }
     }
@@ -263,7 +333,10 @@ impl FoilLike for Foil {
         Foil::set_trailing_edge(self, te);
     }
     fn hash(&self) -> String {
-        Foil::hash(self)
+        Foil::hash(&self.polar_section())
+    }
+    fn polar_section(&self) -> Self {
+        Foil::new(1.0, self.thickness)
     }
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         Foil::get_shape_points(self, n)
@@ -300,6 +373,14 @@ impl FoilLike for Naca4 {
     }
     fn hash(&self) -> String {
         Naca4::hash(self)
+    }
+    fn polar_section(&self) -> Self {
+        Naca4::new(
+            1.0,
+            polar_grid_thickness(self.base.thickness),
+            polar_grid(self.m),
+            polar_grid(self.p),
+        )
     }
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         Naca4::get_shape_points(self, n)
@@ -357,11 +438,11 @@ impl Naca4 {
         }
     }
 
+    /// The polar cache key: camber, camber position and thickness on the
+    /// 0.01 grid — the parameters of [`FoilLike::polar_section`].
     pub fn hash(&self) -> String {
-        format!(
-            "{:5.2},{:5.2},{:5.2}, {:5.2}",
-            self.m, self.p, self.base.thickness, self.base.trailing_edge
-        )
+        let s = self.polar_section();
+        format!("{:5.2},{:5.2},{:5.2}", s.m, s.p, s.base.thickness)
     }
 
     /// Shape points scaled by chord; NACA report 460 with cosine spacing.
@@ -520,16 +601,28 @@ impl Cst {
     /// shape proportions.
     pub fn set_thickness(&mut self, t: f64) {
         let t0 = Self::max_thickness(&self.params);
+        self.base.set_design_thickness(t);
         if t0 > 0.0 {
-            let s = t / t0;
-            for w in self.params.upper_weights.iter_mut() {
-                *w *= s;
-            }
-            for w in self.params.lower_weights.iter_mut() {
-                *w *= s;
-            }
+            self.scale_weights(self.base.thickness / t0);
         }
-        self.base.thickness = t;
+    }
+
+    fn scale_weights(&mut self, s: f64) {
+        for w in self.params.upper_weights.iter_mut() {
+            *w *= s;
+        }
+        for w in self.params.lower_weights.iter_mut() {
+            *w *= s;
+        }
+    }
+
+    /// Bring the shape parameters in line after `base` changed from
+    /// thickness `t_old`.
+    fn follow_base(&mut self, t_old: f64) {
+        if self.base.thickness != t_old && t_old > 0.0 {
+            self.scale_weights(self.base.thickness / t_old);
+        }
+        self.params.te_thickness = self.base.trailing_edge;
     }
 
     /// Set the max camber to `m` (fraction of chord) via the leading-edge
@@ -546,9 +639,10 @@ impl Cst {
         self.params.leading_edge_weight * Self::lem_max(&self.params)
     }
 
-    /// Hash of the unit-chord shape: all 18 parameters at 6 decimals plus
-    /// the (normalized) trailing edge.  Chord-independent, so a chord scale
-    /// change reuses the same cached polar for the same Reynolds bucket.
+    /// Hash of the unit-chord shape: all parameters at 6 decimals, without
+    /// the trailing-edge gap (see [`FoilLike::polar_section`]).
+    /// Chord-independent, so a chord scale change reuses the same cached
+    /// polar for the same Reynolds bucket.
     pub fn hash(&self) -> String {
         let mut s = String::new();
         for w in self
@@ -560,12 +654,8 @@ impl Cst {
             s.push_str(&format!("{:.6},", w));
         }
         s.push_str(&format!(
-            "{:.6},{:.6},{:.6},{:.6},{:.6}",
-            self.params.leading_edge_weight,
-            self.params.te_thickness,
-            self.params.n1,
-            self.params.n2,
-            self.base.trailing_edge
+            "{:.6},{:.6},{:.6}",
+            self.params.leading_edge_weight, self.params.n1, self.params.n2
         ));
         s
     }
@@ -604,14 +694,25 @@ impl FoilLike for Cst {
         self.base.thickness
     }
     fn modify_chord(&mut self, c: f64) {
+        let t = self.base.thickness;
         self.base.modify_chord(c);
+        self.follow_base(t);
     }
     fn set_trailing_edge(&mut self, te: f64) {
-        self.params.te_thickness = te / self.base.chord;
+        let t = self.base.thickness;
         self.base.set_trailing_edge(te);
+        self.follow_base(t);
     }
     fn hash(&self) -> String {
         Cst::hash(self)
+    }
+    fn polar_section(&self) -> Self {
+        // Keep the current thickness: without its gap the section would
+        // fall back to the design thickness.
+        let mut s = self.clone();
+        s.base = Foil::new(1.0, self.base.thickness);
+        s.params.te_thickness = 0.0;
+        s
     }
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         Cst::get_shape_points(self, n)
@@ -671,6 +772,20 @@ impl std::fmt::Display for FoilFamily {
     }
 }
 
+impl FoilFamily {
+    /// Set the section thickness to `t` (fraction of chord).  CST sections
+    /// are keyed on their exact shape, so theirs is rounded up to the 0.01
+    /// grid the other families' polars use; otherwise every chord the design
+    /// tries would need polars of its own.
+    pub fn set_thickness(&mut self, t: f64) {
+        match self {
+            FoilFamily::Naca4(n) => n.base.set_design_thickness(t),
+            FoilFamily::Cst(c) => c.set_thickness((t * 100.0 - 1.0e-9).ceil() / 100.0),
+            FoilFamily::Arad(a) => a.set_thickness(t),
+        }
+    }
+}
+
 impl FoilLike for FoilFamily {
     fn chord(&self) -> f64 {
         match self {
@@ -705,6 +820,13 @@ impl FoilLike for FoilFamily {
             FoilFamily::Naca4(n) => n.hash(),
             FoilFamily::Cst(c) => c.hash(),
             FoilFamily::Arad(a) => a.hash(),
+        }
+    }
+    fn polar_section(&self) -> Self {
+        match self {
+            FoilFamily::Naca4(n) => FoilFamily::Naca4(n.polar_section()),
+            FoilFamily::Cst(c) => FoilFamily::Cst(c.polar_section()),
+            FoilFamily::Arad(a) => FoilFamily::Arad(a.polar_section()),
         }
     }
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
@@ -814,6 +936,85 @@ mod tests {
     }
 
     #[test]
+    fn foils_sharing_a_hash_share_the_polar_section() {
+        // Regression: 9.51% and 10.49% sections share a cache key but were
+        // simulated with their own shapes, so the cached polar depended on
+        // which one came first.
+        fn check<F: FoilLike>(a: F, b: F) {
+            assert_eq!(a.hash(), b.hash());
+            assert_eq!(
+                a.polar_section().get_shape_points(42),
+                b.polar_section().get_shape_points(42)
+            );
+        }
+        check(Naca4::new(0.02, 0.0951, 0.04, 0.4), Naca4::new(0.013, 0.1049, 0.04, 0.4));
+        check(Arad::new(0.02, 0.0951), Arad::new(0.013, 0.1049));
+        // The trailing-edge gap is not part of the polar.
+        let mut gap = Cst::default(0.02);
+        gap.set_trailing_edge(0.0005);
+        check(gap, Cst::default(0.013));
+    }
+
+    #[test]
+    fn sections_are_at_least_as_thick_as_their_trailing_edge() {
+        // Regression: a 0.5 mm trailing edge on a 3.2 mm chord, 6% section
+        // (0.19 mm) opened towards the back.
+        fn check<F: FoilLike>(mut f: F) {
+            let (t, te) = (f.thickness(), 0.0005);
+            f.set_trailing_edge(te);
+            let wide = f.hash();
+            for c in [0.0032, 0.0051, 0.0032] {
+                f.modify_chord(c);
+                assert!(f.thickness() * c >= te - 1.0e-12, "{} at {c}", f.thickness());
+                assert!(f.thickness() * c <= te + 0.01 * c, "no thicker than needed");
+                assert_ne!(f.hash(), wide, "the polar has to follow the shape");
+                // The drawn section (which closes at the nose) agrees.
+                let (_, yl, _, yu) = f.get_shape_points(42);
+                let drawn = yl.iter().zip(&yu).map(|(l, u)| u - l).fold(0.0, f64::max);
+                assert!(drawn >= te - 1.0e-9, "drawn {drawn}");
+            }
+            // A chord wide enough for the gap gets the design thickness back.
+            f.modify_chord(0.02);
+            assert!((f.thickness() - t).abs() < 1.0e-12);
+            assert_eq!(f.hash(), wide);
+        }
+        check(Naca4::new(0.02, 0.06, 0.02, 0.4));
+        check(Arad::new(0.02, 0.06));
+        let mut cst = Cst::default(0.02);
+        cst.set_thickness(0.06);
+        check(cst);
+    }
+
+    #[test]
+    fn trailing_edge_gap_keeps_its_length_when_the_chord_changes() {
+        // Regression: the gap was stored as a chord fraction, so shrinking
+        // the chord thinned a 0.4 mm trailing edge to as little as 0.02 mm.
+        fn gap<F: FoilLike>(f: &F) -> f64 {
+            let (_, yl, _, yu) = f.get_shape_points(42);
+            yu[41] - yl[41]
+        }
+        fn check<F: FoilLike>(mut f: F) {
+            let te = 0.0004;
+            f.set_trailing_edge(te);
+            for c in [0.03, 0.01, 0.0, 0.004] {
+                f.modify_chord(c);
+            }
+            // (The last chordwise sample sits just ahead of the TE.)
+            let g = gap(&f);
+            assert!((g - te).abs() < 0.05 * te, "gap {g} should be {te}");
+        }
+        check(Naca4::new(0.02, 0.10, 0.0, 0.4));
+        check(Cst::default(0.02));
+        check(Arad::new(0.02, 0.10));
+    }
+
+    #[test]
+    fn reynolds_number_uses_the_kinematic_viscosity() {
+        let re = Foil::new(0.1, 0.1).reynolds(15.11);
+        assert!((re - 1.0e5).abs() < 1.0e-6, "Re {re}");
+    }
+
+    #[test]
     fn naca4_max_thickness() {
         // NACA 0012 has max HALF-thickness 0.06 (full 0.12) near x=0.3.
         let f = Naca4::new(1.0, 0.12, 0.0, 0.4);
@@ -849,26 +1050,17 @@ mod tests {
 
     #[test]
     fn camber_raises_the_flatwise_factor() {
-        // A curved section is stiffer than a flat one: camber raises I
-        // about the chord line (the mean line carries area away from the
-        // bending axis), while the edgewise factor is essentially
-        // unchanged.
-        let flat = Naca4::new(1.0, 0.12, 0.0, 0.4).section_shape_factors(1000);
-        let cambered = Naca4::new(1.0, 0.12, 0.02, 0.4).section_shape_factors(1000);
-        assert!(
-            cambered.i_flat > 1.2 * flat.i_flat,
-            "cambered {} vs flat {}",
-            cambered.i_flat,
-            flat.i_flat
-        );
-        // 6% camber at 15% thickness: I about the chord line approaches
-        // and exceeds the rectangle's.
-        let curved = Naca4::new(1.0, 0.15, 0.06, 0.4).section_shape_factors(1000);
-        assert!(
-            curved.i_flat > 1.0,
-            "6%-camber flat factor {}",
-            curved.i_flat
-        );
+        // A curved section is stiffer than a flat one, but only by what its
+        // mean line spreads about the centroid.  Regression: the moment was
+        // taken about the chord line, which credited the centroid's offset
+        // too (1.3 at 6% camber).  References: independent strip integration.
+        let factors = |t: f64, m: f64| Naca4::new(1.0, t, m, 0.4).section_shape_factors(1000);
+        let flat = factors(0.12, 0.0);
+        let curved = factors(0.12, 0.06);
+        for (s, want) in [(factors(0.12, 0.02), 0.486), (factors(0.12, 0.04), 0.525), (curved, 0.590)] {
+            assert!(s.i_flat > flat.i_flat);
+            assert!((s.i_flat - want).abs() < 0.015, "flat factor {} vs {want}", s.i_flat);
+        }
         // The edgewise factor barely moves with camber (the mean line
         // stays along the chord; normal-offset construction shifts it by
         // ~1% here).

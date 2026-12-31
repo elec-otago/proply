@@ -1,7 +1,8 @@
 // Copyright (c) Tim Molteno tim@elec.ac.nz 2026
 //! Persistent polar cache, replacing the Python sqlite `foil_simulator.db`.
 //!
-//! Polars are stored keyed by `"<foil hash>|<reynolds>|<mach>"` in a single
+//! Polars are stored keyed by `"<foil hash>|<reynolds>"` (plus a version, see
+//! `simulator.rs`) in a single
 //! JSON file in the working directory.  Alpha values are stored in radians,
 //! matching what the Python database kept.
 
@@ -74,8 +75,8 @@ struct JournalEntry {
     cd: Vec<f64>,
 }
 
-pub fn cache_key(hash: &str, reynolds: f64, mach: f64) -> String {
-    format!("{}|{}|{}", hash, reynolds, mach)
+pub fn cache_key(hash: &str, reynolds: f64) -> String {
+    format!("{}|{}", hash, reynolds)
 }
 
 /// The append-only journal's path: the cache path with `.journal` appended.

@@ -41,7 +41,7 @@ impl<F: FoilLike> FoilSim for FoilSimulator<F> {
 }
 
 /// The analytic flat-plate model (`PlateSimulatedFoil`): cl = 2 pi alpha,
-/// cd = 1.28 sin alpha.
+/// cd = 1.28 |sin alpha|.
 #[derive(Debug, Clone)]
 pub struct PlateSim {
     pub chord: f64,
@@ -52,7 +52,7 @@ impl FoilSim for PlateSim {
         2.0 * std::f64::consts::PI * alpha
     }
     fn get_cd(&self, _v: f64, alpha: f64) -> f64 {
-        1.28 * alpha.sin()
+        1.28 * alpha.sin().abs()
     }
     fn chord(&self) -> f64 {
         self.chord

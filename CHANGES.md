@@ -1,4 +1,99 @@
 # CHANGES
+## 2026-12-31 — Section-model corrections and input validation
+
+### proply-rs
+
+Section data (every design changes; cached polars are re-simulated, since
+the cache key now carries `POLAR_VERSION`):
+
+- **Polars are interpolated (PCHIP), not fitted.**  The degree-9 fit undercut
+  the drag bucket (~0.009 fitted against 0.014 simulated on a 10%/4% section)
+  and went negative wherever a sweep had a hole (cd = -0.51 on a 38-point
+  sweep that lost -13..7.5 deg).  Sweeps with a hole wider than 3 deg in the
+  -4..10 deg working range are no longer accepted as they are: they are
+  re-run outwards from zero lift (the old retry repeated the same sweep), and
+  fall back to the flat plate only if that fails too.
+- **Reynolds number is `v c / nu`.**  It was also multiplied by the density
+  (22.5% too high), inherited from the Python.
+- **Polars no longer depend on evaluation order.**  NACA and ARA-D polars are
+  keyed on a 0.01 shape grid but were simulated with the first caller's exact
+  shape; the section on the grid is simulated now, at unit chord
+  (`FoilLike::polar_section`).  The caller's chord alone changed the rounding
+  enough to turn a 63-point sweep into a 22-point one.
+- **Flat-plate drag is `1.28 |sin(alpha)|`**: it was negative at negative
+  angles, and is blended into the real polars below Re 30k.
+- **The trailing-edge gap keeps its length** when the design changes the
+  chord.  It was held as a chord fraction, so a 0.4 mm setting could be
+  exported as 0.02 mm.  The gap is no longer part of the polar key.
+- **Sections are at least as thick as their trailing edge.**  Where the
+  requested gap is thicker than the section, the section is thickened (up to
+  the next 1% of chord), and its polar follows.
+- **Sections that cannot be simulated pay for their thickness.**  When a sweep
+  fails, and below Re 10k, the flat-plate model now adds Hoerner's drag of a
+  separated elliptical section, `2 cf (1 + t/c) + 1.1 (t/c)^2`.  The bare
+  plate has no drag at zero incidence, so the design favoured very thick
+  sections (dji_phantom3: 40-59% over the inner blade) exactly because they
+  could not be simulated.
+- A lifting-line design whose final re-solve is rejected (exported in its warm
+  state) is mechanically sized too, on its thrust spread evenly over the
+  disk.  It had no station loads and silently kept the geometric thickness.
+
+- **Mechanically sized blades keep their stiffness.**  The sizing was passed
+  to the re-design as thickness/chord, so a re-design that narrowed the chord
+  lost bending stiffness with its fourth power while the summary still quoted
+  the deflection of the first design (dji_phantom3: 5.7 mm reported, about
+  19 mm for the blade exported).  The re-design now carries the bending
+  inertia each radius needs and thickens narrower sections to provide it.
+  Bending inertia is taken about the section's centroid; it was taken about
+  the chord line, which credited cambered sections with up to twice their
+  stiffness.  The tip station's thrust now counts in full, not by half.  `tip_deflection_mm` is the finished blade's; it is sized again if that is
+  over the limit, and the summary warns if it stays there.
+
+Cruise wake model (props with a wake pitch above about one tip radius):
+
+- **No more rippled root twist.**  The loose-wake induction was a single
+  vortex ring, which pushes the air upstream inboard of the loaded band
+  (rotax_912_uls: -31 m/s at 45 m/s airspeed; twist 42, 29, 68, 46 deg from
+  the hub outward).  It is now the exact azimuth average of the helical wake,
+  a vortex cylinder, with no calibration constant.  Root twist now falls
+  smoothly.  See LIFTING_LINE.md §2.3.
+- The fixed-pitch analysis falls back to solving stations by bisection where a
+  stalled section holds Newton up.
+- The mechanical sizing may take 5 rounds, not 3.
+
+Fewer polar sweeps:
+
+- Sections of 70% thickness or more go straight to the unsimulated model:
+  none of 387 such sweeps in a gallery run succeeded.
+- The Mach number is no longer part of the polar key.  It was never given to
+  the simulation, so the same sweep was repeated for every 0.05 Mach step.
+- The lifting line looks polars up at no more than the speed the
+  attached-flow check allows (`polar_speed_limit`).  Rejected Newton steps
+  and over-loaded candidates asked for polars up to Mach 0.95 on blades
+  whose tips turn at Mach 0.4.
+
+Reporting and input:
+
+- **Lifting-line performance is the exported blade's.**  The twist was
+  smoothed after the last solve, so the report described a slightly different
+  blade.  The exported blade is now analysed at its own fixed twist, and
+  turned by a small collective pitch when its torque is off the target.  A
+  blade with no usable solution of its own carries a warning.
+- **Unconverged lifting-line solves are flagged** (`LiftLineResult::converged`)
+  and never adopted as a design.  An overloaded candidate returned its
+  no-induction circulation with nothing to tell it from a solution.
+- **A failed mechanical re-design restores the first design**: its blade and
+  its geometric thickness law.  The summary said "mechanical", and a BEM
+  design was exported with the failed blade.
+- The "not achievable" warning gives the absorbed torque as a percentage of
+  the target; it printed the relative error under that label.  Lifting-line
+  warnings no longer quote a BEM station count.
+- `DesignParameters::validate()` (CLI and browser) reports unusable input by
+  name instead of panicking: station and loft counts, hub/bore/radius
+  order, `hub_depth` of zero, an unusable motor, and `motor_torque` without
+  `motor_RPM` (which was silently ignored).  Unknown JSON keys are errors;
+  `comment` and the legacy `thrust` / `exclude_zone` keys are still accepted.
+
 ## 2026-09-05 — Hover wake model: pitch-resolved trailed-helix induction
 
 ### proply-rs

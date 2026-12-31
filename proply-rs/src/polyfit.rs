@@ -3,8 +3,8 @@
 //! evaluation (replaces `numpy.poly1d`).
 //!
 //! The fit solves the Vandermonde least-squares problem with a column-scaled
-//! Householder QR, which is robust for the degree-9 polar fits used by the
-//! simulator (x in radians, |x| <= 0.35).
+//! Householder QR, which is robust for high-degree fits (the golden tests
+//! cover degree 9 with x in radians, |x| <= 0.35).
 
 /// Return the coefficients of a degree-`deg` polynomial least-squares fit to
 /// `(x, y)`, ordered highest power first (as `np.polyfit` does).

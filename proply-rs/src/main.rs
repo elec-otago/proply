@@ -318,16 +318,8 @@ fn main() {
         param.log = v;
     }
 
-    if !param.bem && !param.lifting_line {
-        eprintln!(
-            "proply-rs: select a design loop (set `bem` or `lifting_line`, or pass \
-             --bem / --lifting-line)"
-        );
-        exit(1);
-    }
-
-    if param.cst && param.arad {
-        eprintln!("proply-rs: choose one foil family (--naca, --cst or --arad)");
+    if let Err(e) = param.validate() {
+        eprintln!("proply-rs: {}", e);
         exit(1);
     }
 
@@ -363,11 +355,10 @@ fn main() {
         "Optimum Motor Torque {:5.3} Nm at {:5.1} RPM, power={:5.1} Watts",
         optimum_torque, optimum_rpm, power
     );
-    let element_width = (param.radius - param.hub_radius) / param.element_count as f64;
     proply_rs::dprintln!(
         "Blade elements: {} (each covers {:.2} mm of span)",
         param.element_count,
-        element_width * 1000.0
+        param.element_width() * 1000.0
     );
     proply_rs::dprintln!("{}", param);
     proply_rs::dprintln!("\n\n");

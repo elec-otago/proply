@@ -1,7 +1,7 @@
 // Minimal IndexedDB wrapper for the proply polar cache (no dependencies).
 //
 // One object store ("polars") keyed by the polar cache key
-// "<foil hash>|<reynolds>|<mach>", each value {alpha, cl, cd} arrays — the
+// "<foil hash>|<reynolds>|v<version>", each value {alpha, cl, cd} arrays — the
 // same records the Rust PolarStore keeps.  All failures are expected to be
 // handled by the caller: the cache is a pure performance artifact, so a
 // missing/blocked database just means a cold design run.

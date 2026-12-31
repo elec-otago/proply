@@ -26,12 +26,13 @@
 //! ```
 //!
 //! where `i_flat` and `i_edge` are the section's actual second moments
-//! about the chord line and the thickness axis relative to the rectangle
+//! about its centroid (chordwise and thickness axes) relative to the rectangle
 //! ([`crate::foil::SectionShape`], computed from the foil's shape
 //! points).  The chord-line moment contains the **camber**: a curved
 //! (cambered) section is stiffer than a flat one because its mean line
 //! carries area away from the bending axis (`i_flat ≈ 0.47` for a
-//! symmetric NACA section, ≈ 0.62 at 2% camber, ≈ 1.3 at 6% camber);
+//! symmetric NACA section, ≈ 0.49 at 2% camber, ≈ 0.59 at 6% camber and
+//! 12% thickness);
 //! even symmetric, a real section is roughly half as stiff as its
 //! rectangle.  The flatwise term is the z-projection of the *thickness*
 //! (`t·cos θ`); the chordwise term is the z-projection of the *chord*
@@ -64,13 +65,60 @@
 //!
 //! The hub thickness (`hub_depth`) is deliberately not part of this: it
 //! describes the hub mounting, and the blade's airfoil thickness is a
-//! separate structural question answered by the load.  The law is returned
-//! as a radius → *thickness/chord* curve — the foils carry `t/c`, and the
-//! chord is the design's own output, so the sized absolute thickness
-//! scales with the final chord exactly.
+//! separate structural question answered by the load.
+//!
+//! What the load fixes is the *bending inertia* each radius needs, not a
+//! thickness: the design is re-run after the sizing and changes its chords.
+//! The design loop therefore carries a [`StiffnessLaw`] and solves the cubic
+//! again for every chord it tries — a narrower section must be thicker.  (A
+//! law held as thickness/chord let the re-design shrink the chord 10x and
+//! lose the inertia with its fourth power.)
 
 use crate::foil::SectionShape;
 use crate::pchip::Pchip;
+
+/// The bending inertia the blade needs at each radius, about the rotor-disk
+/// chord axis: what the re-design has to provide with whatever chord it picks.
+#[derive(Clone)]
+pub struct StiffnessLaw {
+    inertia: Pchip,
+    twist: Pchip,
+    floor: f64,
+}
+
+impl StiffnessLaw {
+    /// From the needed inertia (m^4) and the section twist (rad) at the radii
+    /// `rr` (m), with the thickness floor (fraction of chord).
+    pub fn new(rr: &[f64], inertia: &[f64], twist: &[f64], floor: f64) -> Self {
+        Self {
+            inertia: Pchip::new(rr, inertia),
+            twist: Pchip::new(rr, twist),
+            floor,
+        }
+    }
+
+    /// The thickness/chord a section of chord `c` needs at radius `r`, not
+    /// below the floor.  Above 1 no section of this chord is stiff enough
+    /// (see [`StiffnessLaw::min_chord`]).
+    pub fn t_over_c(&self, r: f64, c: f64, shape: &SectionShape) -> f64 {
+        let c = c.abs().max(1.0e-9);
+        let k = 12.0 * self.inertia.eval(r).max(0.0) / c;
+        if k <= 0.0 {
+            return self.floor;
+        }
+        let (sin, cos) = self.twist.eval(r).sin_cos();
+        let t = solve_sized_cubic(shape.i_flat * cos * cos, shape.i_edge * c * c * sin * sin, k);
+        (t / c).max(self.floor)
+    }
+
+    /// The narrowest chord that is stiff enough at radius `r`: the one whose
+    /// section, of shape `shape`, is as thick as it is long.
+    pub fn min_chord(&self, r: f64, shape: &SectionShape) -> f64 {
+        let (sin, cos) = self.twist.eval(r).sin_cos();
+        let per_c4 = (shape.i_flat * cos * cos + shape.i_edge * sin * sin) / 12.0;
+        (self.inertia.eval(r).max(0.0) / per_c4.max(1.0e-30)).powf(0.25)
+    }
+}
 
 /// The sized thickness law: station radii (hub → tip, m) and the
 /// thickness-to-chord fraction at each, plus the beam-model bookkeeping
@@ -78,6 +126,8 @@ use crate::pchip::Pchip;
 pub struct ThicknessLaw {
     pub rr: Vec<f64>,
     pub t_over_c: Vec<f64>,
+    /// Bending inertia needed at each station (m^4), before the floor.
+    pub inertia: Vec<f64>,
     /// Predicted tip deflection of the sized blade (m), from the
     /// trapezoid double-integration of `M/(E I)` (twist-aware inertia).
     pub tip_deflection: f64,
@@ -171,40 +221,7 @@ pub fn size_mechanical_thickness(
     {
         return None;
     }
-    // Station panel widths (central differences; endpoints one-sided).
-    let mut dr = vec![0.0; n];
-    dr[0] = rr[1] - rr[0];
-    for i in 1..n - 1 {
-        dr[i] = 0.5 * (rr[i + 1] - rr[i - 1]);
-    }
-    dr[n - 1] = rr[n - 1] - rr[n - 2];
-    if dr.iter().any(|d| !d.is_finite() || *d <= 0.0) {
-        return None;
-    }
-
-    // Per-blade load per unit span, and the total annular thrust sanity
-    // check (a zero-load design — e.g. a failed solve — cannot be sized).
-    let mut q = vec![0.0; n];
-    let mut total = 0.0;
-    for i in 0..n {
-        q[i] = thrust[i] / dr[i] / n_blades as f64;
-        total += thrust[i] * dr[i];
-    }
-    if !total.is_finite() || total <= 0.0 {
-        return None;
-    }
-
-    // Bending moment at each station: trapezoid integration of the load
-    // from the tip inboards — `M(r_i) = ∫ q(s)(s - r_i) ds`.
-    let mut m = vec![0.0; n];
-    for i in 0..n {
-        let mut acc = 0.0;
-        for j in i..n - 1 {
-            let h = rr[j + 1] - rr[j];
-            acc += 0.5 * (q[j] * (rr[j] - rr[i]) + q[j + 1] * (rr[j + 1] - rr[i])) * h;
-        }
-        m[i] = acc;
-    }
+    let m = bending_moments(rr, thrust, n_blades)?;
 
     // Constant-curvature sizing with the shape-and-twist-aware inertia,
     // floored at a minimum fraction of the local chord (the tip moment
@@ -233,25 +250,9 @@ pub fn size_mechanical_thickness(
         t[i] = sized.max(floor);
     }
 
-    // The achieved tip deflection (trapezoid double integration of the
-    // curvature), with the floor applied — with the floor the blade is
-    // stiffer than the sizing everywhere it binds, so the achieved
-    // deflection is at most the allowed one.
-    let mut wpp = vec![0.0; n];
-    for i in 0..n {
-        let c = chords[i].abs().max(1.0e-9);
-        let (cos2, sin2) = (twist[i].cos().powi(2), twist[i].sin().powi(2));
-        let i_sec = shape[i].i_edge * c.powi(3) * t[i] / 12.0 * sin2
-            + shape[i].i_flat * c * t[i].powi(3) / 12.0 * cos2;
-        wpp[i] = m[i] / (modulus * i_sec.max(1.0e-30));
-    }
-    let mut wp = vec![0.0; n];
-    let mut w = vec![0.0; n];
-    for i in 1..n {
-        let h = rr[i] - rr[i - 1];
-        wp[i] = wp[i - 1] + 0.5 * (wpp[i] + wpp[i - 1]) * h;
-        w[i] = w[i - 1] + 0.5 * (wp[i] + wp[i - 1]) * h;
-    }
+    // With the floor applied the blade is stiffer than the sizing wherever
+    // it binds, so the achieved deflection is at most the allowed one.
+    let tip = integrate_deflection(rr, chords, twist, shape, &t, &m, modulus);
 
     Some(ThicknessLaw {
         rr: rr.to_vec(),
@@ -260,20 +261,102 @@ pub fn size_mechanical_thickness(
             .zip(chords.iter())
             .map(|(ti, ci)| (ti / ci.abs().max(1.0e-9)).clamp(0.0, 1.0))
             .collect(),
-        tip_deflection: w[n - 1],
+        inertia: m.iter().map(|m| m.max(0.0) * l * l / (2.0 * modulus * delta)).collect(),
+        tip_deflection: tip,
         deflection_limit: delta,
     })
 }
 
-/// Build the interpolant the design loop evaluates: the thickness/chord
-/// fractions of a sized law as a function of radius.
-pub fn law_interpolant(law: &ThicknessLaw) -> Pchip {
-    Pchip::new(&law.rr, &law.t_over_c)
+/// One blade's bending moment (N m) at each station, from the *annular*
+/// element thrusts: `M(r_i) = Σ_{j>i} T_j (r_j - r_i) / B`.  `None` for a blade that
+/// carries no load (e.g. a failed solve).
+fn bending_moments(rr: &[f64], thrust: &[f64], n_blades: usize) -> Option<Vec<f64>> {
+    let n = rr.len();
+    // Station panel widths (central differences; endpoints one-sided).
+    let mut dr = vec![0.0; n];
+    dr[0] = rr[1] - rr[0];
+    for i in 1..n - 1 {
+        dr[i] = 0.5 * (rr[i + 1] - rr[i - 1]);
+    }
+    dr[n - 1] = rr[n - 1] - rr[n - 2];
+    if dr.iter().any(|d| !d.is_finite() || *d <= 0.0) {
+        return None;
+    }
+    let total: f64 = thrust.iter().zip(&dr).map(|(t, d)| t * d).sum();
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    // Each element's thrust acts at its station.  (Integrating the load per
+    // unit span by trapezoids counted only half of the tip station's, the
+    // one with the longest lever.)
+    let moment = |i: usize| -> f64 {
+        (i..n).map(|j| thrust[j] * (rr[j] - rr[i])).sum::<f64>() / n_blades as f64
+    };
+    Some((0..n).map(moment).collect())
+}
+
+/// Tip deflection (m) of a blade with section thicknesses `t` (m) under the
+/// bending moments `m`: trapezoid double integration of `M/(E I)`.
+fn integrate_deflection(
+    rr: &[f64],
+    chords: &[f64],
+    twist: &[f64],
+    shape: &[SectionShape],
+    t: &[f64],
+    m: &[f64],
+    modulus: f64,
+) -> f64 {
+    let curvature = |i: usize| -> f64 {
+        let c = chords[i].abs().max(1.0e-9);
+        let (cos2, sin2) = (twist[i].cos().powi(2), twist[i].sin().powi(2));
+        let i_sec = shape[i].i_edge * c.powi(3) * t[i] / 12.0 * sin2
+            + shape[i].i_flat * c * t[i].powi(3) / 12.0 * cos2;
+        m[i] / (modulus * i_sec.max(1.0e-30))
+    };
+    let (mut slope, mut w) = (0.0, 0.0);
+    for i in 1..rr.len() {
+        let h = rr[i] - rr[i - 1];
+        let next = slope + 0.5 * (curvature(i) + curvature(i - 1)) * h;
+        w += 0.5 * (slope + next) * h;
+        slope = next;
+    }
+    w
+}
+
+/// Tip deflection (m) of a finished blade under its own thrust: the beam
+/// model of [`size_mechanical_thickness`] on given section thicknesses `t`
+/// (m).  `None` when the blade carries no load.
+#[allow(clippy::too_many_arguments)]
+pub fn tip_deflection(
+    rr: &[f64],
+    chords: &[f64],
+    twist: &[f64],
+    shape: &[SectionShape],
+    t: &[f64],
+    thrust: &[f64],
+    n_blades: usize,
+    modulus: f64,
+) -> Option<f64> {
+    if rr.len() < 2 || n_blades == 0 {
+        return None;
+    }
+    let m = bending_moments(rr, thrust, n_blades)?;
+    Some(integrate_deflection(rr, chords, twist, shape, t, &m, modulus))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tip_load_bends_the_whole_blade() {
+        // A load on the tip station alone: M(r) = T (R - r) / B.
+        let rr = [0.1, 0.2, 0.3, 0.4];
+        let m = bending_moments(&rr, &[0.0, 0.0, 0.0, 6.0], 3).unwrap();
+        for (m, r) in m.iter().zip(rr) {
+            assert!((m - 2.0 * (0.4 - r)).abs() < 1.0e-12, "M({r}) = {m}");
+        }
+    }
 
     /// An untwisted blade: the sizing collapses to the closed form.
     fn zero_twist(n: usize) -> Vec<f64> {
@@ -575,7 +658,7 @@ mod tests {
     #[test]
     fn cambered_sections_size_thinner_than_flat() {
         // A cambered (curved) section is stiffer than a flat one: its
-        // higher i_flat (0.622 vs 0.473 for a 2%-cambered vs symmetric
+        // higher i_flat (0.590 vs 0.473 for a 6%-cambered vs symmetric
         // NACA at 12% t/c) sizes it t ∝ i_flat^(-1/3) thinner.
         let (rr, c, d) = web_default_like();
         let tw = zero_twist(rr.len());
@@ -587,7 +670,7 @@ mod tests {
             .collect();
         let curved: Vec<SectionShape> = (0..rr.len())
             .map(|_| SectionShape {
-                i_flat: 0.622,
+                i_flat: 0.590,
                 i_edge: 0.454,
             })
             .collect();
@@ -597,7 +680,7 @@ mod tests {
             size_mechanical_thickness(&rr, &c, &tw, &curved, &d, 3, 3.0e9, 0.05, 0.0).unwrap();
         let n = flat_law.t_over_c.len() - 1;
         for i in 0..n {
-            let want = (0.473_f64 / 0.622).powf(1.0 / 3.0);
+            let want = (0.473_f64 / 0.590).powf(1.0 / 3.0);
             assert!(
                 (curved_law.t_over_c[i] / flat_law.t_over_c[i] - want).abs() < 1.0e-9,
                 "station {}: {} vs {}",
@@ -693,14 +776,35 @@ mod tests {
     }
 
     #[test]
-    fn interp_reproduces_the_law() {
+    fn stiffness_law_reproduces_the_sizing_at_the_sized_chords() {
         let (rr, c, d) = web_default_like();
-        let law =
-            size_mechanical_thickness(&rr, &c, &zero_twist(rr.len()), &rect(rr.len()), &d, 3, 3.0e9, 0.05, 0.06)
-                .unwrap();
-        let interp = law_interpolant(&law);
-        for (r, tc) in law.rr.iter().zip(law.t_over_c.iter()) {
-            assert!((interp.eval(*r) - tc).abs() < 1.0e-12, "at {}", r);
+        let n = rr.len();
+        let twist: Vec<f64> = (0..n).map(|i| 0.8 - 0.06 * i as f64).collect();
+        let law = size_mechanical_thickness(&rr, &c, &twist, &rect(n), &d, 3, 3.0e9, 0.05, 0.06).unwrap();
+        let stiff = StiffnessLaw::new(&rr, &law.inertia, &twist, 0.06);
+        for i in 0..n {
+            let tc = stiff.t_over_c(rr[i], c[i], &rect(1)[0]);
+            assert!((tc - law.t_over_c[i]).abs() < 1.0e-9, "{tc} vs {} at {i}", law.t_over_c[i]);
+        }
+    }
+
+    #[test]
+    fn a_blade_redrawn_with_narrower_chords_keeps_its_stiffness() {
+        // Regression: the law was held as thickness/chord, so halving the
+        // chord made the blade 16 times as flexible.
+        let (rr, c, d) = web_default_like();
+        let n = rr.len();
+        let (tw, sh) = (zero_twist(n), rect(n));
+        let law = size_mechanical_thickness(&rr, &c, &tw, &sh, &d, 3, 3.0e9, 0.05, 0.0).unwrap();
+        let stiff = StiffnessLaw::new(&rr, &law.inertia, &tw, 0.0);
+        let narrow: Vec<f64> = c.iter().map(|c| 0.5 * c).collect();
+        let t: Vec<f64> = (0..n).map(|i| narrow[i] * stiff.t_over_c(rr[i], narrow[i], &sh[i])).collect();
+        let w = tip_deflection(&rr, &narrow, &tw, &sh, &t, &d, 3, 3.0e9).unwrap();
+        assert!((w / law.tip_deflection - 1.0).abs() < 1.0e-6, "{w} vs {}", law.tip_deflection);
+        // At the narrowest usable chord the section is as thick as it is long.
+        for i in 0..n - 1 {
+            let c = stiff.min_chord(rr[i], &sh[i]);
+            assert!((stiff.t_over_c(rr[i], c, &sh[i]) - 1.0).abs() < 1.0e-6);
         }
     }
 }

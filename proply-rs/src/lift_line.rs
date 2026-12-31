@@ -16,8 +16,8 @@
 //!  * the trailed filaments are azimuthally averaged into coaxial vortex
 //!    rings at the station edges.  A *tight* wake (hover: helix pitch
 //!    small vs the tip radius) azimuth-averages into a stack of ring
-//!    planes one pitch apart, and a *loose* wake (cruise) into the
-//!    single-plane legacy ring; the two are blended on the wake-pitch
+//!    planes one pitch apart, and a *loose* wake (cruise) into a
+//!    continuous vortex cylinder; the two are blended on the wake-pitch
 //!    ratio (see [`wake_tightness`], [`Influence::axial_matrix`]);
 //!  * the wake pitch is *prescribed* from the momentum slipstream of the
 //!    converged load — never from pointwise induced velocities inside the
@@ -43,26 +43,24 @@ use crate::simulator::FoilSimulator;
 
 pub const RHO: f64 = 1.225;
 
-/// Legacy loose-wake prefactor for the axial trailed-ring induction:
+/// Rotor-plane ring prefactor for the axial trailed-ring induction:
 /// `u_i = AXIAL_K * B/(2π) * Σ dg * K`.  Calibrated (against the corrected
 /// Kutta–Joukowski forces) so a lightly loaded blade's disk-averaged `u_i`
 /// matches the actuator-disk value `w/2`, `w = -u_0 + sqrt(u_0² + 2T/(ρA))`
 /// — see the `axial_induction_matches_actuator_disk` test.
 ///
-/// With the wake-pitch model (see [`Influence::axial_matrix`]) this
-/// prefactor scales the *loose-wake* branch of the regime blend: the
-/// legacy single rotor-plane ring at the [`WAKE_OFFSET_K`] offset, used
-/// when the wake helix pitch is large compared with the tip radius.  A
-/// constant cannot serve the tight/hover branch too: a semi-infinite
+/// The ring at the [`WAKE_OFFSET_K`] offset now only starts the wake
+/// iteration ([`Influence::matrices`]); loose wakes use [`cylinder_gain`].
+/// The prefactor remains part of the turn-stack's calibration.  A constant
+/// cannot serve the tight/hover branch by itself: a semi-infinite
 /// helix of pitch `p` induces `B dg / (2 p)` at the rotor plane — a
 /// `1/tan(phi)`-shaped gain, an order of magnitude larger at hover pitch —
 /// so the tight branch carries its own calibration ([`STACK_SCALE`]).
 pub const AXIAL_K: f64 = 2.22;
 
 /// Magnitude bound on the prescribed attack angle (rad).  20 deg = the range
-/// the degree-9 polar fits are fitted over; beyond it the fit is an
-/// unreliable extrapolation (`get_cl` only falls back to the flat-plate model
-/// past 30 deg).
+/// the polar sweeps cover; from 18 deg the section model blends into the
+/// flat plate.
 pub const ALPHA_MAX: f64 = 0.35;
 
 /// Axial offset, as a fraction of the local radius, at which the trailed-ring
@@ -129,19 +127,39 @@ const TANP_MAX: f64 = 1.5;
 
 /// Tightness transition of the wake model: the turn-stack (tight-helix
 /// vortex-cylinder) is used when the wake pitch `p = 2 pi u_wake/omega`
-/// is small compared with the tip radius, the legacy rotor-plane ring
-/// (empirically calibrated against the actuator disk in cruise) when the
-/// wake is loose, with a smoothstep blend in between.  `p/R` equals
+/// is small compared with the tip radius, the semi-infinite vortex cylinder
+/// ([`cylinder_gain`]) when the wake is loose, with a smoothstep blend in
+/// between.  `p/R` equals
 /// `2 pi tan(phi_tip)`; hover wakes run ~0.5-0.9, the cruise calibration
 /// point ~2.2.
 const WAKE_LOOSE_LO: f64 = 0.9;
 const WAKE_LOOSE_HI: f64 = 1.6;
 
 /// Smoothstep tightness weight: 1 (full turn-stack) for `x <= lo`, 0
-/// (legacy rotor-plane ring only) for `x >= hi`.
+/// (vortex cylinder only) for `x >= hi`.
 fn wake_tightness(x: f64) -> f64 {
     let t = ((x - WAKE_LOOSE_LO) / (WAKE_LOOSE_HI - WAKE_LOOSE_LO)).clamp(0.0, 1.0);
     1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Axial velocity at the rotor plane per unit circulation of each of
+/// `n_blades` helices of pitch `2 pi h` (`h = u_wake / omega`), averaged over
+/// the azimuth, anywhere *inside* the helix; outside it the average is zero.
+///
+/// The average of a semi-infinite helix is a semi-infinite vortex cylinder,
+/// and the rotor plane, where it starts, sees half the velocity of the
+/// infinite one.  Summed over the trailed edges this makes the induction
+/// local: `u_i(r) = cylinder_gain * Gamma(r)`, which is annulus momentum
+/// theory.  It needs no calibration, and a lifting blade never sees upwash
+/// from it.
+///
+/// It replaced a single ring in the rotor plane, which reversed the induced
+/// flow inboard of the loaded band: the root of a cruise propeller saw the
+/// air pushed upstream at up to 0.7 of the airspeed, and the twist, which
+/// follows the inflow, came out rippled (rotax_912_uls: 42, 29, 68, 46 deg
+/// from the hub outward).
+fn cylinder_gain(n_blades: usize, h: f64) -> f64 {
+    n_blades as f64 / (4.0 * std::f64::consts::PI * h)
 }
 
 /// Calibration scale of the turn-stack induction (the tight/hover
@@ -210,6 +228,41 @@ pub struct LiftLineResult {
     pub d_torque: Vec<f64>, // element torque (N m)
     pub thrust: f64,
     pub torque: f64,
+    /// Whether this is a solution at all: the circulation residual closed
+    /// ([`GAMMA_RTOL`]) and the wake pitch settled on the thrust
+    /// ([`WAKE_RTOL`]).  When false the numbers only say how overloaded the
+    /// blade is, and must not be reported as its performance.
+    pub converged: bool,
+}
+
+/// Largest circulation residual of a converged solve, relative to the peak
+/// circulation.
+const GAMMA_RTOL: f64 = 1.0e-6;
+
+/// Largest relative thrust change over the last wake-pitch round of a
+/// converged solve.
+const WAKE_RTOL: f64 = 1.0e-2;
+
+/// What the station angle ([`Station::alpha`]) prescribes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Incidence {
+    /// The attack angle: the design problem (the twist follows the inflow).
+    Attack,
+    /// The blade's pitch: the analysis problem (the attack angle is what the
+    /// inflow leaves of it).
+    Pitch,
+}
+
+impl Incidence {
+    /// The attack angle at inflow angle `phi`, clamped to the polar range
+    /// (see [`ALPHA_MAX`]).
+    fn attack(self, angle: f64, phi: f64) -> f64 {
+        match self {
+            Incidence::Attack => angle,
+            Incidence::Pitch => angle - phi,
+        }
+        .clamp(-ALPHA_MAX, ALPHA_MAX)
+    }
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -396,7 +449,39 @@ struct FlowState {
     residual: Vec<f64>,
 }
 
+/// Largest attached-flow ratio of the induced axial velocity to the local
+/// speed `u_0 + ωr` outside the hub zone: beyond ~this the wake model's
+/// small-perturbation assumption fails and the solved state is not a
+/// physical loading.  The spurious states it rejects are far past any
+/// sane value — flywoo's unattached hover state reached ~1.2-1.9, and a
+/// diverged solve (turnigy's mechanical re-design) reached ~8600; healthy
+/// designs sit well below 1.0.
+pub const UI_RATIO_MAX: f64 = 1.0;
+
+/// Hub-zone width as a fraction of the blade span: inside it the root /
+/// hub-loss region legitimately sees reversed or extreme inflow, so the
+/// attached-flow checks start only past this radius.
+pub const HUB_ZONE_FRAC: f64 = 0.15;
+
+/// Outer radius of the hub zone of a blade spanning `r_in..r_out`.
+pub fn hub_zone_radius(r_in: f64, r_out: f64) -> f64 {
+    r_in + HUB_ZONE_FRAC * (r_out - r_in)
+}
+
+/// The highest speed the polars are looked up at for the station at `r`: the
+/// section speed when the induced axial velocity sits at the attached-flow
+/// limit ([`UI_RATIO_MAX`]).  Newton trial steps and over-loaded candidates
+/// go far past it (25x the blade speed at the root), and looking those up
+/// simulated polars at Reynolds numbers no accepted blade reaches.  Only the
+/// polar lookup is limited, not the flow solution.  The hub zone, which has
+/// no attached-flow limit, uses the value at its outer edge.
+fn polar_speed_limit(r: f64, r_in: f64, r_out: f64, u_0: f64, omega: f64) -> f64 {
+    let v = omega * r.max(hub_zone_radius(r_in, r_out));
+    (u_0 + UI_RATIO_MAX * (u_0 + v)).hypot(v)
+}
+
 /// Evaluate the coupled flow (and the circulation residual) for `gamma`.
+#[allow(clippy::too_many_arguments)]
 fn eval_flow<F: FoilLike>(
     gamma: &[f64],
     stations: &[Station],
@@ -405,44 +490,76 @@ fn eval_flow<F: FoilLike>(
     u_mat: &[f64],
     vdiag: &[f64],
     fs: &[&FoilSimulator<F>],
+    incidence: Incidence,
 ) -> FlowState {
     let m = stations.len();
     let (r_in, r_out) = (stations[0].r, stations[m - 1].r);
-    let mut u = vec![0.0; m];
-    let mut v = vec![0.0; m];
-    let mut vv = vec![0.0; m];
-    let mut phi = vec![0.0; m];
-    let mut alpha = vec![0.0; m];
-    let mut cl = vec![0.0; m];
-    let mut residual = vec![0.0; m];
+    let mut st = FlowState {
+        u: vec![0.0; m],
+        v: vec![0.0; m],
+        vv: vec![0.0; m],
+        phi: vec![0.0; m],
+        alpha: vec![0.0; m],
+        cl: vec![0.0; m],
+        residual: vec![0.0; m],
+    };
     for i in 0..m {
         let mut ui = 0.0;
         for j in 0..m {
             ui += u_mat[i * m + j] * gamma[j];
         }
-        let vi = vdiag[i] * gamma[i];
-        u[i] = u_0 + ui;
-        v[i] = omega * stations[i].r - vi;
-        vv[i] = (u[i] * u[i] + v[i] * v[i]).sqrt();
-        phi[i] = u[i].atan2(v[i]);
-        // Prescribed attack angle, clamped to the polar fit range (see
-        // ALPHA_MAX).
-        alpha[i] = stations[i].alpha.clamp(-ALPHA_MAX, ALPHA_MAX);
-        cl[i] = fs[i].get_cl(vv[i], alpha[i]);
-        // The hub-loss factor scales the circulation target (the blade
-        // carries no circulation at the root).
-        let f = hub_loss(stations[i].r, r_in, r_out);
-        residual[i] = gamma[i] - f * 0.5 * stations[i].c * vv[i] * cl[i];
+        let f = station_flow(
+            &stations[i], gamma[i], ui, vdiag[i], u_0, omega, r_in, r_out, fs[i], incidence,
+        );
+        st.u[i] = f.u;
+        st.v[i] = f.v;
+        st.vv[i] = f.vv;
+        st.phi[i] = f.phi;
+        st.alpha[i] = f.alpha;
+        st.cl[i] = f.cl;
+        st.residual[i] = f.residual;
     }
-    FlowState {
-        u,
-        v,
-        vv,
-        phi,
-        alpha,
-        cl,
-        residual,
-    }
+    st
+}
+
+/// The flow at one station (see [`FlowState`]).
+struct StationFlow {
+    u: f64,
+    v: f64,
+    vv: f64,
+    phi: f64,
+    alpha: f64,
+    cl: f64,
+    residual: f64,
+}
+
+/// Evaluate one station carrying circulation `gamma` in the induced axial
+/// velocity `ui`.
+#[allow(clippy::too_many_arguments)]
+fn station_flow<F: FoilLike>(
+    station: &Station,
+    gamma: f64,
+    ui: f64,
+    vdiag: f64,
+    u_0: f64,
+    omega: f64,
+    r_in: f64,
+    r_out: f64,
+    fs: &FoilSimulator<F>,
+    incidence: Incidence,
+) -> StationFlow {
+    let u = u_0 + ui;
+    let v = omega * station.r - vdiag * gamma;
+    let vv = (u * u + v * v).sqrt();
+    let phi = u.atan2(v);
+    let alpha = incidence.attack(station.alpha, phi);
+    let v_max = polar_speed_limit(station.r, r_in, r_out, u_0, omega);
+    let cl = fs.get_cl(vv.min(v_max), alpha);
+    // The hub-loss factor scales the circulation target (the blade carries
+    // no circulation at the root).
+    let f = hub_loss(station.r, r_in, r_out);
+    let residual = gamma - f * 0.5 * station.c * vv * cl;
+    StationFlow { u, v, vv, phi, alpha, cl, residual }
 }
 
 /// Dense Gaussian elimination (partial pivoting): solve `A x = b`, `A`
@@ -497,6 +614,8 @@ fn solve_linear(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
 /// `Gamma_i - 1/2 c_i V_i cl(alpha_i(Gamma)) = 0` by **damped Newton**
 /// (dense analytic Jacobian + Armijo backtracking line search).  Robust for
 /// the nonlinear stall polars where a Gauss-Seidel fixed point limit-cycles.
+/// Returns the circulation and whether it solves the system.
+#[allow(clippy::too_many_arguments)]
 fn newton_solve<F: FoilLike>(
     stations: &[Station],
     omega: f64,
@@ -505,7 +624,8 @@ fn newton_solve<F: FoilLike>(
     vdiag: &[f64],
     fs: &[&FoilSimulator<F>],
     gamma0: &[f64],
-) -> Vec<f64> {
+    incidence: Incidence,
+) -> (Vec<f64>, bool) {
     let m = stations.len();
     // Warm start: seed with a nearby converged circulation (e.g. the previous
     // design evaluation's) so Newton converges in 1-2 steps.  The line search
@@ -519,7 +639,7 @@ fn newton_solve<F: FoilLike>(
         vec![0.0; m]
     };
     for _iter in 0..80 {
-        let st = eval_flow(&gamma, stations, u_0, omega, u_mat, vdiag, fs);
+        let st = eval_flow(&gamma, stations, u_0, omega, u_mat, vdiag, fs, incidence);
         let rinf = st.residual.iter().fold(0.0f64, |a, x| a.max(x.abs()));
         if rinf < 1.0e-10 {
             break;
@@ -534,28 +654,41 @@ fn newton_solve<F: FoilLike>(
             let mut g0 = vec![0.0; m];
             for i in 0..m {
                 let v0 = (u_0 * u_0 + (omega * stations[i].r).powi(2)).sqrt();
-                let a0 = stations[i].alpha.clamp(-ALPHA_MAX, ALPHA_MAX);
+                let a0 = incidence.attack(stations[i].alpha, u_0.atan2(omega * stations[i].r));
                 let f = hub_loss(stations[i].r, stations[0].r, stations[m - 1].r);
                 g0[i] = f * 0.5 * stations[i].c * v0 * fs[i].get_cl(v0, a0);
             }
-            return g0;
+            return (g0, false);
         }
         let r2 = st.residual.iter().map(|x| x * x).sum::<f64>();
 
-        // Build the analytic Jacobian J = dR/dGamma.  alpha is prescribed
-        // (independent of Gamma), so cl depends on Gamma only through V; the
+        // Build the analytic Jacobian J = dR/dGamma.  A prescribed alpha is
+        // independent of Gamma, so cl depends on Gamma only through V; the
         // weak Reynolds dependence of the polar is neglected.  Thus
         // dR_i/dGamma_j = delta_ij - F_i * 1/2 c cl dV/dGamma_j with F the
-        // hub-loss factor.
+        // hub-loss factor.  At a prescribed pitch alpha also moves with the
+        // inflow angle, which adds F_i * 1/2 c V cl' dphi/dGamma_j.
         let mut jac = vec![0.0; m * m];
         for i in 0..m {
             let (u, v, vv, cl) = (st.u[i], st.v[i], st.vv[i], st.cl[i]);
             let f = hub_loss(stations[i].r, stations[0].r, stations[m - 1].r);
+            let cl_slope = if incidence == Incidence::Pitch && st.alpha[i].abs() < ALPHA_MAX {
+                const H: f64 = 1.0e-3;
+                let v_max = polar_speed_limit(
+                    stations[i].r, stations[0].r, stations[m - 1].r, u_0, omega,
+                );
+                let at = |a: f64| fs[i].get_cl(vv.min(v_max), a);
+                (at(st.alpha[i] + H) - at(st.alpha[i] - H)) / (2.0 * H)
+            } else {
+                0.0
+            };
             for j in 0..m {
                 let du = u_mat[i * m + j];
                 let dv = if i == j { -vdiag[i] } else { 0.0 };
                 let dv_p = (u * du + v * dv) / vv.max(1.0e-30);
-                let jv = if i == j { 1.0 } else { 0.0 } - f * 0.5 * stations[i].c * cl * dv_p;
+                let dphi = (v * du - u * dv) / (vv * vv).max(1.0e-30);
+                let jv = if i == j { 1.0 } else { 0.0 }
+                    - f * 0.5 * stations[i].c * (cl * dv_p - vv * cl_slope * dphi);
                 jac[i * m + j] = jv;
             }
         }
@@ -571,7 +704,7 @@ fn newton_solve<F: FoilLike>(
         let mut accepted = false;
         for _ls in 0..24 {
             let cand: Vec<f64> = (0..m).map(|i| gamma[i] + lambda * delta[i]).collect();
-            let st2 = eval_flow(&cand, stations, u_0, omega, u_mat, vdiag, fs);
+            let st2 = eval_flow(&cand, stations, u_0, omega, u_mat, vdiag, fs, incidence);
             let r2c = st2.residual.iter().map(|x| x * x).sum::<f64>();
             if r2c <= (1.0 - 1.0e-4 * lambda) * r2 || lambda < 1.0e-6 {
                 gamma = cand;
@@ -581,6 +714,90 @@ fn newton_solve<F: FoilLike>(
             lambda *= 0.5;
         }
         if !accepted {
+            break;
+        }
+    }
+    let closes = |gamma: &[f64]| -> bool {
+        let st = eval_flow(gamma, stations, u_0, omega, u_mat, vdiag, fs, incidence);
+        let tol = residual_tolerance(gamma);
+        st.residual.iter().all(|x| x.abs() <= tol)
+    };
+    if closes(&gamma) {
+        return (gamma, true);
+    }
+    if incidence == Incidence::Pitch {
+        let swept = bracket_solve(stations, omega, u_0, u_mat, vdiag, fs, &gamma, incidence);
+        if closes(&swept) {
+            return (swept, true);
+        }
+    }
+    (gamma, false)
+}
+
+/// The circulation residual a solved system may leave ([`GAMMA_RTOL`]).
+fn residual_tolerance(gamma: &[f64]) -> f64 {
+    GAMMA_RTOL * gamma.iter().fold(0.0f64, |a, g| a.max(g.abs())) + 1.0e-10
+}
+
+/// Fallback for [`newton_solve`] at a fixed pitch.  The lift curve of a
+/// stalling section has kinks and falling stretches, where the residual of
+/// one station can dip close to zero without reaching it and hold Newton
+/// there.  Solve the stations in turn instead, each for the sign change of
+/// its own residual closest to its present circulation, until all of them
+/// close.  The caller checks the result.
+#[allow(clippy::too_many_arguments)]
+fn bracket_solve<F: FoilLike>(
+    stations: &[Station],
+    omega: f64,
+    u_0: f64,
+    u_mat: &[f64],
+    vdiag: &[f64],
+    fs: &[&FoilSimulator<F>],
+    gamma0: &[f64],
+    incidence: Incidence,
+) -> Vec<f64> {
+    const SWEEPS: usize = 30;
+    const SAMPLES: usize = 80;
+    let m = stations.len();
+    let (r_in, r_out) = (stations[0].r, stations[m - 1].r);
+    let mut gamma = gamma0.to_vec();
+    let top = 2.0 * gamma.iter().fold(0.0f64, |a, g| a.max(g.abs()));
+    for _ in 0..SWEEPS {
+        let tol = residual_tolerance(&gamma);
+        let mut moved = false;
+        for i in 0..m {
+            let others: f64 =
+                (0..m).filter(|&j| j != i).map(|j| u_mat[i * m + j] * gamma[j]).sum();
+            let residual = |g: f64| {
+                let ui = others + u_mat[i * m + i] * g;
+                station_flow(&stations[i], g, ui, vdiag[i], u_0, omega, r_in, r_out, fs[i], incidence)
+                    .residual
+            };
+            if residual(gamma[i]).abs() <= 0.1 * tol {
+                continue;
+            }
+            let at = |k: usize| top * k as f64 / SAMPLES as f64;
+            let values: Vec<f64> = (0..=SAMPLES).map(|k| residual(at(k))).collect();
+            let distance = |k: usize| (0.5 * (at(k) + at(k + 1)) - gamma[i]).abs();
+            let Some(k) = (0..SAMPLES)
+                .filter(|&k| (values[k] < 0.0) != (values[k + 1] < 0.0))
+                .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+            else {
+                continue;
+            };
+            let (mut lo, mut hi) = (at(k), at(k + 1));
+            for _ in 0..50 {
+                let mid = 0.5 * (lo + hi);
+                if (residual(mid) < 0.0) == (values[k] < 0.0) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            gamma[i] = 0.5 * (lo + hi);
+            moved = true;
+        }
+        if !moved {
             break;
         }
     }
@@ -637,20 +854,27 @@ impl Influence {
     /// with `p_j = 2 pi a_j tan(phi_j)` and `tanp[j] = tan(phi_j)` (see
     /// the module docs).  The table is precomputed on the z grid, so one
     /// matrix build is O(m^2 * planes) — cheap enough for an outer
-    /// iteration of the wake-pitch fixed point.
+    /// iteration of the wake-pitch fixed point.  Loose wakes use the
+    /// continuous average instead ([`cylinder_gain`]).
     pub fn axial_matrix(&self, tanp: &[f64]) -> Vec<f64> {
         let m = self.vdiag.len();
         let pref = AXIAL_K * self.n_blades as f64 / (2.0 * std::f64::consts::PI);
         let reach = WAKE_REACH * self.r[self.r.len() - 1];
         // Wake tightness from the tip edge's pitch ratio p/R_tip =
         // 2 pi tan(phi_tip): tight wakes use the turn-stack (vortex
-        // cylinder), loose wakes the legacy rotor-plane ring.
-        let ratio = 2.0
-            * std::f64::consts::PI
-            * tanp[m].clamp(TANP_MIN, TANP_MAX)
-            * self.edge[m]
-            / self.r[m - 1];
-        let tight = wake_tightness(ratio);
+        // cylinder), loose wakes the continuous cylinder.  The pitch is
+        // uniform over the disk; the tip edge has it unclamped.
+        let h = tanp[m].clamp(TANP_MIN, TANP_MAX) * self.edge[m];
+        let tight = wake_tightness(2.0 * std::f64::consts::PI * h / self.r[m - 1]);
+        let mut u = vec![0.0; m * m];
+        if tight < 1.0 {
+            for i in 0..m {
+                u[i * m + i] = (1.0 - tight) * cylinder_gain(self.n_blades, h);
+            }
+        }
+        if tight == 0.0 {
+            return u;
+        }
         // Stacked kernel per (station, edge): sum over the edge helix's
         // ring planes, interpolated on the z table.
         let mut s = vec![0.0; m * (m + 1)];
@@ -671,16 +895,13 @@ impl Influence {
                     }
                     sum += self.z_interp(row + j, z);
                 }
-                // Blend with the legacy rotor-plane ring (loose wakes).
-                let legacy = self.kmat[row + j];
-                s[row + j] = tight * STACK_SCALE * sum + (1.0 - tight) * legacy;
+                s[row + j] = tight * STACK_SCALE * sum;
             }
         }
-        let mut u = vec![0.0; m * m];
         for ci in 0..m {
             let row = ci * (m + 1);
             for j in 0..m {
-                u[ci * m + j] = pref * (s[row + j + 1] - s[row + j]);
+                u[ci * m + j] += pref * (s[row + j + 1] - s[row + j]);
             }
         }
         u
@@ -765,6 +986,35 @@ pub fn solve_with_influence<F: FoilLike>(
     seed: &[f64],
     infl: &Influence,
 ) -> LiftLineResult {
+    solve_flow(stations, n_blades, omega, u_0, fs, seed, infl, Incidence::Attack)
+}
+
+/// Analyse a blade of fixed geometry: as [`solve_with_influence`], but
+/// `stations[i].alpha` is the blade's *pitch* (twist) at the station and the
+/// attack angles are part of the solution (`LiftLineResult::alpha`).
+pub fn analyse_with_influence<F: FoilLike>(
+    stations: &[Station],
+    n_blades: usize,
+    omega: f64,
+    u_0: f64,
+    fs: &[&FoilSimulator<F>],
+    seed: &[f64],
+    infl: &Influence,
+) -> LiftLineResult {
+    solve_flow(stations, n_blades, omega, u_0, fs, seed, infl, Incidence::Pitch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_flow<F: FoilLike>(
+    stations: &[Station],
+    n_blades: usize,
+    omega: f64,
+    u_0: f64,
+    fs: &[&FoilSimulator<F>],
+    seed: &[f64],
+    infl: &Influence,
+    incidence: Incidence,
+) -> LiftLineResult {
     let m = stations.len();
     let r: Vec<f64> = stations.iter().map(|s| s.r).collect();
     let dr = &infl.dr;
@@ -791,11 +1041,25 @@ pub fn solve_with_influence<F: FoilLike>(
     // A few re-solve rounds converge on T (the circulation is nearly
     // induction-independent: alpha is prescribed).  The regime blend (see
     // [`wake_tightness`]) weights the turn-stack (tight/hover wakes)
-    // against the legacy rotor-plane ring (loose wakes) on the wake pitch
-    // ratio x = 2 pi u_p / (omega R_tip).
+    // against the vortex cylinder (loose wakes) on the wake pitch ratio
+    // x = 2 pi u_p / (omega R_tip).
     let area = momentum_area(&r);
-    let mut u_mat = infl.matrices();
-    let mut gamma = newton_solve(stations, omega, u_0, &u_mat, &infl.vdiag, fs, seed);
+    let wake_tanp = |u_p: f64| -> Vec<f64> {
+        infl.edge
+            .iter()
+            .map(|&e| (u_p / (omega * e.max(1.0e-9))).clamp(TANP_MIN, TANP_MAX))
+            .collect()
+    };
+    // First guess: the unloaded wake's pitch where the airspeed alone sets a
+    // usable one, else the pitch-independent ring.
+    let x_0 = 2.0 * std::f64::consts::PI * u_0 / (omega * r[m - 1]);
+    let mut u_mat = if x_0 > WAKE_LOOSE_LO {
+        infl.axial_matrix(&wake_tanp(u_0))
+    } else {
+        infl.matrices()
+    };
+    let (mut gamma, mut closed) =
+        newton_solve(stations, omega, u_0, &u_mat, &infl.vdiag, fs, seed, incidence);
     let mut seed_g = gamma.clone();
     let axial_force = |gamma: &[f64]| -> f64 {
         let nb = n_blades as f64;
@@ -807,33 +1071,41 @@ pub fn solve_with_influence<F: FoilLike>(
             .sum()
     };
     let mut thrust_est = axial_force(&gamma);
-    for _ in 0..4 {
+    let mut wake_settled = false;
+    // The design problem needs few rounds: its circulation barely depends on
+    // the wake.  At a fixed pitch the attack angles follow the wake, so the
+    // rounds couple more strongly, and this is the state that is reported.
+    let (rounds, wake_tol) = match incidence {
+        Incidence::Attack => (4, 1.0e-3),
+        Incidence::Pitch => (40, 1.0e-5),
+    };
+    for _ in 0..rounds {
         let w = (-u_0 + (u_0 * u_0 + 2.0 * thrust_est.max(0.0) / (RHO * area)).sqrt()).max(0.0);
         // The 0.3 m/s floor on the disk convection only guards the
         // zero-thrust edge of the design space (e.g. feathered descent)
         // against a zero-pitch singularity; it is far below every loaded
         // operating point.
         let u_p = (u_0 + 0.5 * w).max(0.3);
-        let tanp: Vec<f64> = infl
-            .edge
-            .iter()
-            .map(|&e| (u_p / (omega * e.max(1.0e-9))).clamp(TANP_MIN, TANP_MAX))
-            .collect();
-        let um = infl.axial_matrix(&tanp);
-        let gm = newton_solve(stations, omega, u_0, &um, &infl.vdiag, fs, &seed_g);
+        let um = infl.axial_matrix(&wake_tanp(u_p));
+        let (gm, ok) =
+            newton_solve(stations, omega, u_0, &um, &infl.vdiag, fs, &seed_g, incidence);
+        closed = ok;
         let t_new = axial_force(&gm);
         u_mat = um;
         gamma = gm.clone();
         seed_g = gm;
-        if (t_new - thrust_est).abs() <= 1.0e-3 * thrust_est.abs().max(1.0e-6) {
+        let change = (t_new - thrust_est).abs() / thrust_est.abs().max(1.0e-6);
+        wake_settled = change <= WAKE_RTOL;
+        if change <= wake_tol {
             break;
         }
         thrust_est = t_new;
     }
     res.gamma = gamma.clone();
+    res.converged = closed && wake_settled;
 
     // Final induced velocities and inflow angles from the converged gamma.
-    let flow = eval_flow(&gamma, stations, u_0, omega, &u_mat, &infl.vdiag, fs);
+    let flow = eval_flow(&gamma, stations, u_0, omega, &u_mat, &infl.vdiag, fs, incidence);
     for (i, g) in gamma.iter().enumerate() {
         res.u_i[i] = flow.u[i] - u_0;
         res.v_i[i] = infl.vdiag[i] * g;
@@ -855,9 +1127,10 @@ pub fn solve_with_influence<F: FoilLike>(
         let u = u_0 + ui;
         let v = (omega * r[i] - vi).max(0.05 * omega * r[i]);
         let vv = (u * u + v * v).sqrt();
-        // Same prescribed (clamped) attack angle the circulation was solved for.
+        // Same (clamped) attack angle the circulation was solved for.
         let alpha = res.alpha[i];
-        let cd = fs[i].get_cd(vv, alpha);
+        let v_max = polar_speed_limit(r[i], r[0], r[m - 1], u_0, omega);
+        let cd = fs[i].get_cd(vv.min(v_max), alpha);
         let dt = nb * (RHO * gamma[i] * v - 0.5 * RHO * vv * stations[i].c * cd * u) * dr[i];
         let dq = nb * (RHO * gamma[i] * u + 0.5 * RHO * vv * stations[i].c * cd * v) * r[i] * dr[i];
         res.d_thrust[i] = dt;
@@ -918,6 +1191,28 @@ mod tests {
             sims.push(fs);
         }
         (stations, sims)
+    }
+
+    #[test]
+    fn polar_lookups_stay_within_the_attached_flow_speed() {
+        // Regression: rejected Newton steps looked polars up at Mach 0.95 on
+        // blades whose tips turn at Mach 0.4, which simulated hundreds of
+        // polars nothing used.
+        let (omega, r_in, r_out) = (1166.0, 0.012, 0.114);
+        for u_0 in [0.0, 10.0] {
+            for i in 0..=20 {
+                let r = r_in + (r_out - r_in) * i as f64 / 20.0;
+                let limit = polar_speed_limit(r, r_in, r_out, u_0, omega);
+                // Every state the attached-flow check accepts is below it.
+                let v = omega * r;
+                let fastest = (u_0 + UI_RATIO_MAX * (u_0 + v)).hypot(v);
+                assert!(limit >= fastest - 1.0e-9, "r = {r}: {limit} < {fastest}");
+                assert!(limit <= polar_speed_limit(r_out, r_in, r_out, u_0, omega));
+            }
+        }
+        // In hover the tip limit is sqrt(2) times the tip speed.
+        let tip = polar_speed_limit(r_out, r_in, r_out, 0.0, omega);
+        assert!((tip - 2.0_f64.sqrt() * omega * r_out).abs() < 1.0e-9);
     }
 
     #[test]
@@ -1033,6 +1328,58 @@ mod tests {
     }
 
     #[test]
+    fn cylinder_gain_is_the_azimuth_average_of_a_helix() {
+        // Integrate Biot-Savart along one semi-infinite helix and average the
+        // axial velocity over the azimuth: B/(4 pi h) inside, 0 outside.
+        let (a, h) = (1.0, 0.45);
+        let (turns, per_turn, n_az) = (60, 90, 24);
+        let point = |s: usize| {
+            let th = 2.0 * std::f64::consts::PI * s as f64 / per_turn as f64;
+            [a * th.cos(), a * th.sin(), h * th]
+        };
+        for (rho, expect) in [(0.3, cylinder_gain(1, h)), (0.7, cylinder_gain(1, h)), (1.5, 0.0)] {
+            let mean = (0..n_az)
+                .map(|k| {
+                    let az = 2.0 * std::f64::consts::PI * (k as f64 + 0.5) / n_az as f64;
+                    let p0 = [rho * az.cos(), rho * az.sin(), 0.0];
+                    (0..turns * per_turn)
+                        .map(|s| biot_savart(p0, point(s), point(s + 1), 1.0)[2])
+                        .sum::<f64>()
+                })
+                .sum::<f64>()
+                / n_az as f64;
+            assert!(
+                (mean - expect).abs() < 0.02 * cylinder_gain(1, h),
+                "rho = {rho}: {mean} vs {expect}"
+            );
+        }
+    }
+
+    #[test]
+    fn cruise_blades_see_no_upwash() {
+        // Regression: the rotor-plane ring reversed the induced flow at the
+        // root of cruise blades (-31 m/s at 45 m/s airspeed on rotax_912_uls),
+        // and the twist rippled by 38 deg with it.
+        let (r_in, r_out, m) = (0.1, 0.6, 36);
+        let radii: Vec<f64> =
+            (0..m).map(|i| r_in + (r_out - r_in) * i as f64 / (m - 1) as f64).collect();
+        let (stations, sims) = plate_setup(&radii, 0.15, 0.10);
+        let fs_refs: Vec<&FoilSimulator<crate::foil::Naca4>> = sims.iter().collect();
+        let omega = crate::optimize::rpm2omega(1950.0);
+        for u_0 in [35.0, 45.0, 60.0] {
+            let res = solve(&stations, 3, omega, u_0, &fs_refs, &[]);
+            assert!(res.converged, "u_0 = {u_0}");
+            for i in 0..m {
+                assert!(res.u_i[i] >= -1.0e-9, "u_0 = {u_0}: u_i {} at {i}", res.u_i[i]);
+                assert!(
+                    i == 0 || res.phi[i] < res.phi[i - 1] + 0.5_f64.to_radians(),
+                    "u_0 = {u_0}: inflow angle rises at {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn swirl_is_b_gamma_over_4pi_r() {
         // The tangential induced velocity from the trailed-sheet model is
         // v_i = B * Gamma / (4 pi r); check the coupling helper reproduces it
@@ -1094,14 +1441,86 @@ mod tests {
         let infl = influence(&radii, 2);
         let u_mat = infl.matrices();
         let vdiag = infl.vdiag.clone();
-        let gamma = newton_solve(&stations, omega, u_0, &u_mat, &vdiag, &fs_refs, &[]);
-        let st = eval_flow(&gamma, &stations, u_0, omega, &u_mat, &vdiag, &fs_refs);
+        let (gamma, closed) =
+            newton_solve(&stations, omega, u_0, &u_mat, &vdiag, &fs_refs, &[], Incidence::Attack);
+        assert!(closed, "a solved system must be flagged as converged");
+        let st =
+            eval_flow(&gamma, &stations, u_0, omega, &u_mat, &vdiag, &fs_refs, Incidence::Attack);
         let rinf = st.residual.iter().fold(0.0f64, |a, x| a.max(x.abs()));
         assert!(rinf < 1.0e-6, "Newton residual too large: {:.3e}", rinf);
         // A non-trivial, physically-sane circulation was found.
         for g in &gamma {
             assert!(g.is_finite() && *g >= 0.0, "circulation {} not sane", g);
         }
+    }
+
+    #[test]
+    fn analysis_at_the_solved_twist_recovers_the_design_state() {
+        // Design (prescribed attack angle) and analysis (prescribed pitch)
+        // are the same equations: feeding the solved twist back must return
+        // the same circulation and forces, from a cold start.
+        let radii: Vec<f64> = (0..10).map(|i| 0.02 + 0.01 * i as f64).collect();
+        let omega = crate::optimize::rpm2omega(9000.0);
+        for u_0 in [0.0, 8.0] {
+            let (stations, sims) = plate_setup(&radii, 0.012, 0.08);
+            let fs_refs: Vec<&FoilSimulator<crate::foil::Naca4>> = sims.iter().collect();
+            let infl = influence(&radii, 2);
+            let design = solve_with_influence(&stations, 2, omega, u_0, &fs_refs, &[], &infl);
+            assert!(design.converged, "design solve at u_0 = {u_0}");
+            let blade: Vec<Station> = stations
+                .iter()
+                .zip(design.phi.iter().zip(&design.alpha))
+                .map(|(s, (phi, alpha))| Station { r: s.r, c: s.c, alpha: phi + alpha })
+                .collect();
+            let an = analyse_with_influence(&blade, 2, omega, u_0, &fs_refs, &[], &infl);
+            assert!(an.converged, "analysis at u_0 = {u_0}");
+            assert!((an.thrust / design.thrust - 1.0).abs() < 2.0e-3, "{} vs {}", an.thrust, design.thrust);
+            assert!((an.torque / design.torque - 1.0).abs() < 2.0e-3, "{} vs {}", an.torque, design.torque);
+            for i in 0..radii.len() {
+                assert!((an.alpha[i] - 0.08).abs() < 1.0e-3, "alpha {}", an.alpha[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn bracketing_fallback_finds_newtons_solution() {
+        // The fallback for stations Newton gets stuck on must solve the same
+        // coupled equations, from a start far from the answer.
+        let radii: Vec<f64> = (0..10).map(|i| 0.02 + 0.01 * i as f64).collect();
+        let omega = crate::optimize::rpm2omega(9000.0);
+        let infl = influence(&radii, 2);
+        for (u_0, u_mat) in [(8.0, infl.matrices()), (25.0, infl.axial_matrix(&[1.0; 11]))] {
+            let (mut stations, sims) = plate_setup(&radii, 0.012, 0.0);
+            for s in &mut stations {
+                s.alpha = f64::atan2(u_0, omega * s.r) + 0.12;
+            }
+            let fs_refs: Vec<&FoilSimulator<crate::foil::Naca4>> = sims.iter().collect();
+            let (newton, closed) = newton_solve(
+                &stations, omega, u_0, &u_mat, &infl.vdiag, &fs_refs, &[], Incidence::Pitch,
+            );
+            assert!(closed);
+            let peak = newton.iter().cloned().fold(0.0, f64::max);
+            let start: Vec<f64> =
+                (0..10).map(|i| if i % 2 == 0 { 0.0 } else { 1.5 * peak }).collect();
+            let swept = bracket_solve(
+                &stations, omega, u_0, &u_mat, &infl.vdiag, &fs_refs, &start, Incidence::Pitch,
+            );
+            for i in 0..10 {
+                assert!((swept[i] - newton[i]).abs() < 1.0e-5 * peak, "{} vs {}", swept[i], newton[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unsolvable_blade_is_flagged() {
+        // Regression: an overloaded blade returned the no-induction
+        // circulation with nothing to tell it from a solution.
+        let radii: Vec<f64> = (0..10).map(|i| 0.02 + 0.01 * i as f64).collect();
+        let (stations, sims) = plate_setup(&radii, 1.0, 0.3);
+        let fs_refs: Vec<&FoilSimulator<crate::foil::Naca4>> = sims.iter().collect();
+        let omega = crate::optimize::rpm2omega(9000.0);
+        let res = solve(&stations, 6, omega, 0.0, &fs_refs, &[]);
+        assert!(!res.converged, "T = {}", res.thrust);
     }
 
     #[test]
@@ -1247,14 +1666,11 @@ mod tests {
 
     #[test]
     fn axial_induction_matches_actuator_disk() {
-        // Calibration check on AXIAL_K: the disk-averaged axial induced
+        // Momentum check on the loose-wake cylinder: the disk-averaged axial induced
         // velocity of a lightly loaded blade must match the actuator-disk
         // value u_disk = w/2 with w = -u_0 + sqrt(u_0^2 + 2T/(rho A)) to
-        // ~25% (the trailed-ring model is a rotor-plane approximation).
-        // A constant prefactor cannot hold this at every operating point
-        // (see the AXIAL_K doc), but the check trips a gross
-        // mis-calibration such as the pre-correction 0.35x under-induction
-        // or a missing blade-count factor.
+        // ~25% (few, coarse stations).  Trips on a missing blade-count or
+        // pitch factor.
         let radii: Vec<f64> = (0..6).map(|i| 0.02 + 0.01 * i as f64).collect();
         let (stations, sims) = plate_setup(&radii, 0.006, 0.06);
         let fs_refs: Vec<&FoilSimulator<crate::foil::Naca4>> = sims.iter().collect();
@@ -1291,7 +1707,7 @@ mod tests {
         // regime (hover) through the WAKE_LOOSE_LO..HI blend band to the
         // loose regime (cruise).  The two actuator-disk tests pin the band
         // ends; this one probes the middle, where the smoothstep mixes the
-        // turn-stack and the legacy ring — the operating territory of
+        // turn-stack and the cylinder — the operating territory of
         // mid-size props (honda_gx35 sits near x ~ 1.05).  The disk-averaged
         // ui must stay within a factor 0.5-1.5 of the momentum slipstream
         // w/2 at EVERY step; a blend that sagged or overshot in the band

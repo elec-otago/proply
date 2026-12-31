@@ -81,7 +81,8 @@ or `GPa`:
 
 A bare number keeps its historical unit — metres for lengths,
 millimetres for `trailing_edge` — so every existing file parses exactly
-as before (a legacy `thrust` key in an old file is ignored).
+as before (legacy `thrust` and `exclude_zone` keys, and a `comment`, are ignored;
+any other unknown key is an error, so typos are caught).
 
 Design the same propeller with CST (Kulfan) station foils instead of the
 NACA 4-series:
@@ -204,8 +205,8 @@ average induces at each station an axial `u_i` and the classical swirl
 `v_i = B·Γ/(4πr)`.  The axial wake model is **pitch-resolved**: tight
 (hover-class) wakes are the turn-stack azimuth average of the trailed
 helices — a stack of ring planes one wake pitch apart, so the disk
-interior sees actuator-disk-style downwash — blended onto the legacy
-calibrated single rotor-plane ring for loose wakes.  The wake pitch
+interior sees actuator-disk-style downwash — blended onto
+the vortex cylinder, the exact average, for loose wakes.  The wake pitch
 follows the momentum slipstream of the converged load, prescribed from
 the disk-integral thrust (`T → pitch → re-solve`, never pointwise
 `ui → pitch`).
@@ -296,7 +297,7 @@ configuration.
   tests compare the optimizer result against scipy SLSQP on the same
   objectives.
 - `foil_simulator.rs` replicates the polar pipeline: Reynolds number
-  snapped to `np.geomspace(3e4, 2e6, 20)`, degree-9 polynomial fit of
+  snapped to `np.geomspace(3e4, 2e6, 20)`, PCHIP interpolation of
   cl/cd over alpha in radians, flat-plate fallback outside the envelope.
   One deliberate deviation from the Python: the airfoil's trailing edge is
   **closed** for the polar solve (the ~0.25 mm design gap has negligible

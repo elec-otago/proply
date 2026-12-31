@@ -367,9 +367,11 @@ mod tests {
         assert_eq!(y["design"]["thickness_law"], "geometric");
         assert!(y["design"].get("tip_deflection_mm").is_none());
 
-        p.mech_thickness_law = Some(crate::pchip::Pchip::new(
+        p.mech_thickness_law = Some(crate::thickness::StiffnessLaw::new(
             &[0.006, 0.06],
-            &[0.28, 0.06],
+            &[1.0e-11, 0.0],
+            &[0.8, 0.2],
+            0.06,
         ));
         p.mech_tip_deflection = Some(0.0034);
         let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None);

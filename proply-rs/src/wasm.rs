@@ -123,16 +123,6 @@ impl PropSession {
     pub fn design(&self, params_json: String) -> Result<DesignOutput, JsValue> {
         let param =
             DesignParameters::from_json(&params_json).map_err(|e| JsValue::from_str(&e))?;
-        if !param.bem && !param.lifting_line {
-            return Err(JsValue::from_str(
-                "select a design loop (set `bem` or `lifting_line` in the design JSON)",
-            ));
-        }
-        if param.cst && param.arad {
-            return Err(JsValue::from_str(
-                "choose one foil family (naca, cst or arad)",
-            ));
-        }
         let outcome =
             pipeline::run_design(&param, self.store.clone()).map_err(|e| JsValue::from_str(&e))?;
         Ok(outcome.into())

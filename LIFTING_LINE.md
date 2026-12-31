@@ -117,16 +117,30 @@ The ring kernels are precomputed once per `Influence` on a log-spaced
 log-interpolated lookups, not fresh Biot–Savart.  Each edge's stack runs
 to `WAKE_REACH · R` with at least `WAKE_PLANES_MIN = 24` planes.
 
-### 2.3 Loose wakes: the legacy ring
+### 2.3 Loose wakes: the vortex cylinder
 
-For a *loose* wake the turn-stack is the wrong quadrature (the
-circumferential average of a loose frozen helix decays away from the
-actuator-disk induction — the cruise calibration lives in the near
-wake), so the single rotor-plane ring remains the model there, carrying
-its own calibration `AXIAL_K` (effectively the `1/tan φ` gain at its
-calibration point — a single constant cannot serve both regimes because
-the helix induction gain is `1/tan φ`-shaped, an order of magnitude
-larger at hover pitch).
+A loose wake has no turns close to the rotor plane, so a stack of rings is a
+poor quadrature of it.  Its azimuth average is known in closed form instead:
+a semi-infinite helix of pitch `2πh` (`h = u_p / ω`) averages to a
+semi-infinite vortex cylinder.  At the rotor plane, where the cylinder
+starts, the axial velocity is half that of the infinite one inside, and zero
+outside.  Summed over the trailed edges, only the bound circulation at the
+station's own radius remains:
+
+```text
+u_i(r) = B Γ(r) / (4 π h)          (cylinder_gain)
+```
+
+This is annulus momentum theory.  It has no calibration constant, and the
+induced flow is never reversed under a lifting blade.
+`cylinder_gain_is_the_azimuth_average_of_a_helix` checks it against
+Biot–Savart along a helix.
+
+Until 2026-12-31 this branch was the single ring of §2.1, with its interior
+upwash.  In cruise it drove the root inflow of `rotax_912_uls` to −31 m/s at
+45 m/s airspeed, and the twist, which follows the inflow, ran 42 → 29 → 68 →
+46° from the hub outward.  The ring now only supplies the first guess of the
+wake solve where the airspeed alone gives no usable pitch.
 
 ### 2.4 The regime blend
 
@@ -137,12 +151,13 @@ x = p_tip / R = 2 π tan φ_tip · a_m / R ≈ 2 π u_p / (ω R)
 ```
 
 with a smoothstep (`wake_tightness`) that is 1 (full turn-stack) for
-`x ≤ WAKE_LOOSE_LO = 0.9` and 0 (legacy ring only) for
+`x ≤ WAKE_LOOSE_LO = 0.9` and 0 (vortex cylinder only) for
 `x ≥ WAKE_LOOSE_HI = 1.6`:
 
 ```text
-per (i, j):  S_ij = tight(x) · STACK_SCALE · Σ_n K̂_ij(z_n)  +  (1 − tight(x)) · K_ij
-u_i = AXIAL_K · B/(2π) · Σ_j (S_{i,j+1} − S_{i,j}) · Γ_j
+per (i, j):  S_ij = STACK_SCALE · Σ_n K̂_ij(z_n)
+u_i = tight(x) · AXIAL_K · B/(2π) · Σ_j (S_{i,j+1} − S_{i,j}) · Γ_j
+      + (1 − tight(x)) · B/(4πh) · Γ_i
 ```
 
 The turn-stack branch carries its own hover calibration,
@@ -181,6 +196,11 @@ passes solve hundreds of nearby candidates).  Two guards:
   diverging iterate;
 - polars are nonlinear through stall, which is exactly why a Gauss–Seidel
   fixed point (which limit-cycles here) is not used.
+
+At a fixed pitch (the analysis of the exported blade) a stalling section can
+hold Newton in a dip of its residual that never reaches zero.  If Newton
+fails there, `bracket_solve` solves the stations in turn, each by bisection
+on its own residual, and the result is kept only if every residual closes.
 
 ## 4. The wake-pitch fixed point
 
@@ -285,6 +305,15 @@ against the textbook `½ρV²c(cl cosφ − cd sinφ)` form).
   (and a design-branch re-match when the cold state misses), with a
   fallback to the optimizer's warm state when no physical re-solve of
   the exported geometry reaches the target (reported explicitly);
+- the exported blade is then analysed as it is exported: smoothing the
+  twist moves it off the solved `phi + alpha`, so the same equations are
+  solved with the *pitch* prescribed (`alpha = twist − phi`,
+  `analyse_with_influence`) and the whole blade is turned by the small
+  collective pitch that restores the design torque (`trim_pitch`).  The
+  reported thrust and torque are this state's; if it has no usable
+  solution the summary carries a warning and the optimizer's estimate;
+- a solve that did not close (circulation residual or wake pitch,
+  `LiftLineResult::converged`) is never adopted as a design;
 - `--mech-thickness` sizes the section thickness from the converged
   station loads before the final pass — see
   [MECHANICAL.md](MECHANICAL.md).
@@ -292,19 +321,24 @@ against the textbook `½ρV²c(cl cosφ − cd sinφ)` form).
 ## 7. Calibration and tests
 
 All in `lift_line.rs::tests` (plate-polar blades, `cl = 2πα`,
-`cd = 1.28 sin α`, so the model is what is being tested, not the polars):
+`cd = 1.28 |sin α|`, so the model is what is being tested, not the polars):
 
 | test | what it pins |
 |---|---|
+| `cylinder_gain_is_the_azimuth_average_of_a_helix` | the loose-wake induction vs Biot–Savart along a helix |
+| `cruise_blades_see_no_upwash` | no reversed induced flow, and an inflow angle that falls from hub to tip |
+| `bracketing_fallback_finds_newtons_solution` | the stalled-station fallback solves the same equations |
 | `biot_savart_ring_matches_closed_form` / `ring_kernel_on_axis_is_one_over_2a` | Biot–Savart discretisation vs the closed form `a²/(2(a²+z²)^{3/2})` |
 | `swirl_is_b_gamma_over_4pi_r` | the tangential induction exactly |
-| `axial_induction_matches_actuator_disk` | **cruise calibration**: disk-averaged `ui` over the loaded stations matches `w/2` (25 % band) |
+| `axial_induction_matches_actuator_disk` | **cruise check**: disk-averaged `ui` over the loaded stations matches `w/2` (25 % band) |
 | `hover_axial_induction_matches_actuator_disk` | **hover calibration** (the turn-stack branch, `STACK_SCALE`): same check at `u_0 = 0` (25 % band) |
 | `axial_induction_tracks_momentum_across_wake_regimes` | u_0 swept hover → cruise: at every step the disk-averaged `ui` stays within 0.5–1.5× the momentum `w/2` (probes the mid-blend band) |
 | `hub_loss_tapers_root_circulation` | circulation vanishes at the root, smoothstep shape |
 | `forces_match_blade_element_projection` | element dT/dQ equal the blade-element projection |
 | `thrust_survives_the_hover_limit` | the `u → v` projection does not collapse at `u_0 → 0` |
 | `doubling_blades_doubles_thrust` | blade-count scaling |
+| `analysis_at_the_solved_twist_recovers_the_design_state` | design and fixed-pitch analysis agree |
+| `an_unsolvable_blade_is_flagged` | an overloaded blade is not reported as solved |
 | `newton_converges_to_zero_residual`, `kernel_does_not_amplify_circulation_steps` | solver and kernel robustness |
 
 ## 8. Assumptions and limitations
@@ -315,9 +349,12 @@ All in `lift_line.rs::tests` (plate-polar blades, `cl = 2πα`,
 - **One momentum scalar.**  The pitch is uniform across the disk (a
   single `u_p`); radially varying slipstream is not modelled (and must
   not be added pointwise inside a solve — see the invariant above).
-- **Two-regime blend.**  The tight/loose blend is calibrated at its two
-  endpoints (hover and the cruise test point) with two constants
-  (`AXIAL_K`, `STACK_SCALE`); the middle of the blend band is covered by
+- **No blade-local tip loss in loose wakes.**  The azimuth average is what
+  the blades see only in the limit of many blades.  With few, the induction
+  at the blade is higher near the tip (Prandtl's factor), so cruise designs
+  are somewhat optimistic there.
+- **Two-regime blend.**  The tight branch is calibrated at hover
+  (`AXIAL_K · STACK_SCALE`), the loose one is not calibrated; the middle of the blend band is covered by
   the sweep test but is a heuristic mixture of two differently-valid
   models.
 - **Root region.**  Inboard of the hub-loss ramp the flow is a model
