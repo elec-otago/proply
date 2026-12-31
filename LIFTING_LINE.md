@@ -293,14 +293,26 @@ against the textbook `½ρV²c(cl cosφ − cd sinφ)` form).
   (cached) polars at the station's Reynolds number, quantised to whole
   degrees and then smoothed (least-squares fit, floored at zero), with
   the root unload applied;
-- each candidate geometry is solved with a *common attack offset* `da`
-  (bounded by `DA_MIN = −0.45` … `DA_MAX = 0.12` rad) matched by
-  bisection so the blade absorbs exactly the demanded torque `Q_target`
-  at the design RPM (torque is monotone in `da` over the attached range)
-  — the achieved thrust is then maximised by the chord/camber search;
-  no thrust target is iterated;
-- circulation and flow sanity filters (`circulation_smooth`,
-  `flow_ui_sane`) reject candidates whose solves left spurious states;
+- each candidate geometry is solved with a *common attack offset* `da`,
+  matched with Brent's method so the blade absorbs the demanded torque
+  `Q_target` at the design RPM within 0.2% (torque is monotone in `da` over
+  the attached range).  `da` starts at `DA_MIN = −0.45` rad; upwards each
+  station stops at its own section's maximum lift (`attack_limits`), or
+  0.12 rad above its best-L/D angle where that section has no simulated
+  polar.  A blade that cannot reach the torque is returned as such, in its
+  closest usable state (`TorqueMatch`);
+- candidates are ranked by `design_score = 1.5 err − T/T_ideal`, with `err`
+  the relative torque error beyond the 0.2% tolerance and `T_ideal` the
+  thrust of an ideal actuator disk at the same shaft power.  Ideal thrust
+  rises no faster than in proportion to torque, so with a weight above 1
+  missing the target never pays; a much larger weight would rank blades by
+  torque alone.  In the final choice a blade that meets the torque beats
+  any that does not;
+- the chord search is a Nelder–Mead from the full chord and from a mid-range
+  chord, with every simplex vertex inside the bounds;
+- circulation and flow sanity filters (`state_defect`) reject candidates
+  whose solves left spurious states.  Rejected blades score behind all
+  usable ones, ordered by how far their best state is from being usable;
 - the winning blade's exported geometry is verified by a cold re-solve
   (and a design-branch re-match when the cold state misses), with a
   fallback to the optimizer's warm state when no physical re-solve of

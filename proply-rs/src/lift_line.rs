@@ -217,7 +217,7 @@ pub struct Station {
 }
 
 /// Result of a converged lifting-line solve.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LiftLineResult {
     pub gamma: Vec<f64>,    // bound circulation per blade (m^2/s)
     pub u_i: Vec<f64>,      // axial induced velocity (m/s), slipstream sense
@@ -233,6 +233,9 @@ pub struct LiftLineResult {
     /// ([`WAKE_RTOL`]).  When false the numbers only say how overloaded the
     /// blade is, and must not be reported as its performance.
     pub converged: bool,
+    /// Largest circulation residual left, relative to the peak circulation:
+    /// how far an unconverged solve is from a solution.
+    pub residual: f64,
 }
 
 /// Largest circulation residual of a converged solve, relative to the peak
@@ -1106,6 +1109,9 @@ fn solve_flow<F: FoilLike>(
 
     // Final induced velocities and inflow angles from the converged gamma.
     let flow = eval_flow(&gamma, stations, u_0, omega, &u_mat, &infl.vdiag, fs, incidence);
+    let peak = gamma.iter().fold(0.0f64, |a, g| a.max(g.abs()));
+    res.residual =
+        flow.residual.iter().fold(0.0f64, |a, x| a.max(x.abs())) / peak.max(1.0e-12);
     for (i, g) in gamma.iter().enumerate() {
         res.u_i[i] = flow.u[i] - u_0;
         res.v_i[i] = infl.vdiag[i] * g;

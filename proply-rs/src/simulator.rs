@@ -323,6 +323,17 @@ impl BucketPolar {
         }
     }
 
+    /// The angle of maximum lift of the simulated sweep, `None` without one.
+    fn max_lift_alpha(&self) -> Option<f64> {
+        const SAMPLES: usize = 120;
+        let BucketPolar::Sweep { cl, lo, hi, .. } = self else {
+            return None;
+        };
+        (0..=SAMPLES)
+            .map(|k| lo + (hi - lo) * k as f64 / SAMPLES as f64)
+            .max_by(|a, b| cl.eval(*a).total_cmp(&cl.eval(*b)))
+    }
+
     /// (cl, cd) at `alpha` (radians).
     fn eval(&self, alpha: f64) -> (f64, f64) {
         let plate = flat_plate(alpha);
@@ -425,6 +436,29 @@ impl<F: FoilLike> FoilSimulator<F> {
         let at_lo = self.bucket_polar(re_grid(lo)).eval(alpha);
         let at_hi = self.bucket_polar(re_grid(hi)).eval(alpha);
         lerp(at_lo, at_hi, w)
+    }
+
+    /// The attack angle (rad) of maximum lift at speed `v`, blended between
+    /// the bracketing Reynolds buckets like the polars themselves.  `None`
+    /// when a bucket has no simulated polar: the flat plate never stalls.
+    pub fn max_lift_alpha(&self, v: f64) -> Option<f64> {
+        if self.plate_mode {
+            return None;
+        }
+        let (ma, re) = {
+            let f = self.foil.borrow();
+            (f.mach(v), f.reynolds(v))
+        };
+        if ma > 0.97 || re < RE_FLAT_PLATE {
+            return None;
+        }
+        let (lo, hi, w) = re_bracket(re.max(RE_MIN));
+        let at_lo = self.bucket_polar(re_grid(lo)).max_lift_alpha()?;
+        if w <= 0.0 {
+            return Some(at_lo);
+        }
+        let at_hi = self.bucket_polar(re_grid(hi)).max_lift_alpha()?;
+        Some((1.0 - w) * at_lo + w * at_hi)
     }
 
     /// The section model of the single grid bucket at `reynolds` (a
@@ -1072,6 +1106,18 @@ mod tests {
         assert!(polar_is_usable(&sweep_with_hole(2.0..4.0)));
         assert!(polar_is_usable(&sweep_with_hole(12.0..20.5)));
         assert!(polar_is_usable(&sweep_with_hole(-20.5..-6.0)));
+    }
+
+    #[test]
+    fn maximum_lift_is_that_of_the_simulated_sweep() {
+        let mut sweep = sweep_with_hole(99.0..99.0);
+        for (a, cl) in sweep.alpha.iter().zip(sweep.cl.iter_mut()) {
+            // Lift peaks at 10 degrees; the flat plate beyond keeps rising.
+            *cl = 1.2 - 40.0 * (a - 10.0 * DEG2RAD).powi(2);
+        }
+        let stall = BucketPolar::from_sweep(&sweep).max_lift_alpha().unwrap();
+        assert!((stall / DEG2RAD - 10.0).abs() < 0.5, "{}", stall / DEG2RAD);
+        assert!(BucketPolar::FlatPlate { cd0: 0.02 }.max_lift_alpha().is_none());
     }
 
     #[test]

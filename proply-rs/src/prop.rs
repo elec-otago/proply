@@ -36,14 +36,107 @@ pub const CAMBER_CANDIDATES: [f64; 3] = [0.0, 0.02, 0.04];
 
 /// Minimum chord (m) anywhere on the blade.
 const CH_FLOOR: f64 = 0.002;
-/// Bounds on the common attack-angle offset `da` over the best-L/D angles
-/// (rad).  `DA_MAX` sits ~7 deg above best-L/D, below deep stall; `DA_MIN`
-/// may also trim *through* zero lift: torque is monotone in `da` across the
-/// whole range, so the inner bisection can match a low torque target at any
+/// Lower bound on the common attack-angle offset `da` over the best-L/D
+/// angles (rad).  It may trim *through* zero lift: torque is monotone in `da`
+/// across the whole range, so the torque match can meet a low target at any
 /// chord — without it, a full-chord blade whose torque already exceeds the
-/// target could never converge, as `da > 0` only adds torque.
+/// target could never converge, as `da > 0` only adds torque.  The upper
+/// bound is each section's own maximum lift (see [`attack_limits`]).
 const DA_MIN: f64 = -0.45;
-const DA_MAX: f64 = 0.12;
+/// How far above its best-L/D angle (rad) a section without a simulated
+/// polar may be loaded: the flat plate has no maximum lift to stop at.
+const DA_MAX_UNSIMULATED: f64 = 0.12;
+
+/// Relative torque error at which a design evaluation counts as meeting its
+/// target.
+const TORQUE_TOL: f64 = 2.0e-3;
+/// The same for the design a pass reports.
+const TORQUE_TOL_FINAL: f64 = 2.0e-4;
+/// Weight of the relative torque error in [`design_score`].  Ideal thrust
+/// rises no faster than in proportion to the torque, so any weight above 1
+/// makes missing the target unprofitable.  A much larger one would rank
+/// blades by torque alone, whatever their thrust.
+const TORQUE_WEIGHT: f64 = 1.5;
+/// The mid-range start of the chord search, on its `[0, 1]` scale.
+const MID_START: f64 = 0.7;
+/// Scores from here up belong to blades without a usable state.
+const SCORE_UNUSABLE: f64 = 1.0e3;
+
+/// The actuator disk of the blade at the design's shaft power: the scale the
+/// design score measures thrust on.
+#[derive(Clone, Copy, Debug)]
+struct IdealDisk {
+    /// Thrust (N) that takes the whole shaft power without losses.
+    thrust: f64,
+    /// d ln(thrust) / d ln(power): 2/3 in hover, towards 1 at high airspeed.
+    exponent: f64,
+}
+
+impl IdealDisk {
+    /// Solve `T (u_0 + v_i) = P` with `v_i = -u_0/2 + sqrt(u_0^2/4 + T/(2 rho A))`.
+    fn new(power: f64, u_0: f64, radius: f64) -> Self {
+        let two_rho_a = 2.0 * lift_line::RHO * std::f64::consts::PI * radius * radius;
+        // In terms of v_i the power is 2 rho A v_i (u_0 + v_i)^2, which rises
+        // monotonically: bisect from the hover value, an upper bound.
+        let (mut lo, mut hi) = (0.0, (power.max(1.0e-12) / two_rho_a).cbrt());
+        for _ in 0..60 {
+            let v = 0.5 * (lo + hi);
+            if two_rho_a * v * (u_0 + v) * (u_0 + v) < power {
+                lo = v;
+            } else {
+                hi = v;
+            }
+        }
+        let v = 0.5 * (lo + hi);
+        Self {
+            thrust: two_rho_a * v * (u_0 + v),
+            exponent: (u_0 + 2.0 * v) / (u_0 + 3.0 * v),
+        }
+    }
+}
+
+/// The value a design is judged on (lower is better): its thrust as a share
+/// of the ideal disk's, less a penalty for missing the torque target.  An
+/// error within [`TORQUE_TOL`] is not penalised; the thrust is scaled to the
+/// target torque instead, so that the leftover error is not noise.
+fn design_score(thrust: f64, torque: f64, q_target: f64, ideal: &IdealDisk) -> f64 {
+    let ratio = torque / q_target.max(1.0e-9);
+    let err = (ratio - 1.0).abs();
+    let at_target = ratio.clamp(1.0 - TORQUE_TOL, 1.0 + TORQUE_TOL).powf(-ideal.exponent);
+    let score = TORQUE_WEIGHT * (err - TORQUE_TOL).max(0.0)
+        - at_target * thrust / ideal.thrust.max(1.0e-12);
+    score.min(SCORE_UNUSABLE - 1.0)
+}
+
+/// The attack angles (rad) at offset `da` over the best-L/D angles `base`,
+/// each held at its section's `limit`, faded out at the root by `unload`.
+fn attack_angles(base: &[f64], limit: &[f64], da: f64, unload: &[f64]) -> Vec<f64> {
+    (0..base.len())
+        .map(|i| (base[i] + da).clamp(-lift_line::ALPHA_MAX, limit[i]) * unload[i])
+        .collect()
+}
+
+/// The largest attack angle (rad) each station may be set to: its section's
+/// maximum lift, smoothed like the best-L/D angles, or a fixed margin over
+/// the best-L/D angle where the section has no simulated polar.  Never below
+/// the best-L/D angle itself.
+fn attack_limits(rr: &[f64], base: &[f64], max_lift: &[Option<f64>]) -> Vec<f64> {
+    let raw: Vec<f64> = base
+        .iter()
+        .zip(max_lift)
+        .map(|(b, stall)| stall.unwrap_or(b + DA_MAX_UNSIMULATED))
+        .collect();
+    smooth_alpha_curve(rr, &raw)
+        .iter()
+        .zip(base)
+        .map(|(l, b)| l.max(*b).min(lift_line::ALPHA_MAX))
+        .collect()
+}
+
+/// The offset from which every station sits at its limit.
+fn largest_offset(base: &[f64], limit: &[f64]) -> f64 {
+    base.iter().zip(limit).map(|(b, l)| l - b).fold(0.0, f64::max)
+}
 
 /// Inboard fraction of the blade span (hub → tip) over which the
 /// prescribed attack angle ramps down to zero at the hub.  The discrete
@@ -1142,6 +1235,7 @@ impl Prop {
         label: &str,
         camber_dist: &[f64],
         alpha_base: &[f64],
+        alpha_limit: &[f64],
         // Warm start for the first Nelder-Mead run: the previous torque
         // match's winning controls (`None` = start from the full chord).
         // The incumbent's pass re-optimizes from its previous optimum, so
@@ -1168,9 +1262,9 @@ impl Prop {
         }
 
         // Design variables `x ∈ [0,1]^n_ctrl` log-map to the control chords;
-        // the common attack offset `da ∈ [DA_MIN, DA_MAX]` over the best-L/D
+        // the common attack offset `da ∈ [DA_MIN, da_max]` over the best-L/D
         // angles is matched so the absorbed torque equals `q_target` by an
-        // inner monotone bisection (`meet_torque` below), not optimized.
+        // inner root search (`meet_torque` below), not optimized.
         // `alpha_i =
         // best_L/D_i + da` is prescribed (`twist = phi + alpha`), so there is
         // no twist<->induction feedback; the circulation solve is converged
@@ -1180,7 +1274,10 @@ impl Prop {
         // safety), so there are no taper/cap kinks.
         let state = RefCell::new(elements);
         let pg = RefCell::new(vec![0.0; m]); // warm-start gamma
-        let da_hint = RefCell::new(None::<f64>);
+        // The last match's offset and d(relative torque)/d(da).
+        let da_hint = RefCell::new((0.0_f64, 8.0_f64));
+        let da_max = largest_offset(alpha_base, alpha_limit);
+        let ideal = IdealDisk::new(q_target * omega, u_0, param.radius);
 
         // eval(controls, da): chord = smooth shape-preserving cubic (PCHIP)
         // spline through the N control values at `ref_r` (kink-free, clipped to
@@ -1190,15 +1287,9 @@ impl Prop {
                     da: f64,
                     elems: &mut Vec<BladeElement<FoilFamily>>,
                     seed: &[f64]|
-         -> (f64, f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, SolveState) {
+         -> lift_line::LiftLineResult {
             let unload = root_unload_ramp(rr, param.hub_radius);
-            let alphas: Vec<f64> = alpha_base
-                .iter()
-                .zip(&unload)
-                .map(|(&ab, &w)| {
-                    (ab + da).clamp(-lift_line::ALPHA_MAX, lift_line::ALPHA_MAX) * w
-                })
-                .collect();
+            let alphas = attack_angles(alpha_base, alpha_limit, da, &unload);
             let spl = Pchip::new(ref_r, controls);
             for i in 0..m {
                 let cap_i = max_chord(param, n_blades, rr[i], alphas[i]).max(CH_FLOOR);
@@ -1219,26 +1310,13 @@ impl Prop {
             for i in 0..m {
                 elems[i].set_twist(res.phi[i] + alphas[i]);
             }
-            let chords: Vec<f64> = elems.iter().map(|be| be.foil.borrow().chord()).collect();
-            (
-                res.thrust,
-                res.torque,
-                alphas,
-                chords,
-                res.gamma.clone(),
-                res.phi,
-                SolveState { u_i: res.u_i, converged: res.converged },
-            )
+            res
         };
 
         // Outer optimizer over the N control values: for each candidate shape,
-        // an inner **monotone `da` bisection** (below) matches the absorbed
-        // torque to `q_target`, so the outer NelderMead only needs to
-        // maximise the thrust among shapes that absorb exactly the target
-        // torque.  Seeded at the full chord — the torque-capable geometry —
-        // so it cannot be trapped in a thin/low-torque region.
-        // (da, err, thrust, torque, alpha, chord, phi) — one design candidate.
-        type MeetOutcome = (f64, f64, f64, f64, Vec<f64>, Vec<f64>, Vec<f64>);
+        // an inner root search in `da` matches the absorbed torque to
+        // `q_target`, so the outer Nelder-Mead only needs to maximise the
+        // thrust among shapes that absorb the target torque.
         // A converged solve is usable only while every station carries
         // non-negative circulation: the section models (and their polar
         // fits) can support spurious flow branches with an outboard
@@ -1250,157 +1328,136 @@ impl Prop {
         // brake wastes torque budget, but only if it is never adopted here.
         // An unconverged solve is not a state of the blade at all: its torque
         // may still bracket the target, but it is never adopted.
-        let physical = |q: f64, g: &[f64], state: &SolveState| -> bool {
-            state.converged
-                && q.is_finite()
-                && q > 0.0
-                && g.iter().all(|&x| x.is_finite() && x >= -1.0e-9)
-                && circulation_smooth(g)
-                && flow_ui_sane(&state.u_i, rr, u_0, omega)
-        };
+        let defect = |r: &lift_line::LiftLineResult| state_defect(r, rr, u_0, omega);
+
+        // Find the offset at which the blade absorbs the target torque within
+        // `tol`, starting from the last match.
         let meet_torque = |controls: &[f64],
                            elems: &mut Vec<BladeElement<FoilFamily>>,
-                           pg_r: &RefCell<Vec<f64>>,
-                           hint_da: Option<f64>|
-         -> (MeetOutcome, bool) {
-            // returns (da, err, thrust, torque, alpha, chord, phi, reachable)
-            let mut cur: Vec<f64> = pg_r.borrow().clone();
-            let mut bst: Option<MeetOutcome> = None; // da, err, t, q, alpha, chord, phi
-            let mut prev: Option<(f64, f64)> = None; // (da, torque)
-            let mut bracket: Option<(f64, f64)> = None;
-            // Prefer the sample closest to the target torque; at equal error
-            // prefer the larger thrust (the efficiency objective).
-            let better = |err: f64, t: f64, b: &Option<MeetOutcome>| -> bool {
-                match b {
-                    None => true,
-                    Some((_, be, bt, _, _, _, _)) => {
-                        err < *be - 1.0e-9 || ((err - *be).abs() < 1.0e-9 && t > *bt)
-                    }
+                           tol: f64|
+         -> TorqueMatch {
+            let (hint, slope) = *da_hint.borrow();
+            // Seed of the next solve: the last converged circulation.
+            let mut seed = pg.borrow().clone();
+            let mut best: Option<Matched> = None;
+            let mut least_defect = f64::INFINITY;
+            // Solve at one offset; returns the signed relative torque error.
+            let mut sample = |da: f64, best: &mut Option<Matched>| -> f64 {
+                let r = eval(controls, da, elems, &seed);
+                let miss = (r.torque - q_target) / q_target.max(1.0e-9);
+                if r.converged {
+                    seed = r.gamma.clone();
                 }
+                let bad = defect(&r);
+                least_defect = least_defect.min(bad);
+                if bad == 0.0 && best.as_ref().is_none_or(|b| miss.abs() < b.err) {
+                    *best = Some(Matched {
+                        da,
+                        err: miss.abs(),
+                        t: r.thrust,
+                        q: r.torque,
+                        gamma: r.gamma,
+                        phis: r.phi,
+                    });
+                }
+                miss
             };
+            let met = |best: &Option<Matched>| best.as_ref().is_some_and(|b| b.err <= tol);
 
-            // Warm start: evaluate the previous `da` first; if it already
-            // meets the target, return immediately (a single circulation
-            // solve).  The acceptance requires a physical result: a
-            // warm-started Newton solve can land on a brake-tip branch, and
-            // the objective must not reward that state.
-            if let Some(hd) = hint_da {
-                if (DA_MIN..=DA_MAX).contains(&hd) {
-                    let (t, q, alphas, chords, g, phis, state) = eval(controls, hd, elems, &cur);
-                    let err = (q - q_target).abs() / q_target.max(1.0e-9);
-                    cur = g;
-                    if err <= 0.03 && physical(q, &cur, &state) {
-                        *pg_r.borrow_mut() = cur.clone();
-                        crate::dprintln!(
-                            "lift-line [{}] ctrl=[{}] da={:.3} (warm): T={:.4} Q={:.4}",
-                            label,
-                            controls
-                                .iter()
-                                .map(|c| format!("{:.4}", c))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                            hd,
-                            t,
-                            q
+            let mut a = hint.clamp(DA_MIN, da_max);
+            let mut fa = sample(a, &mut best);
+            let mut slope_now = None;
+            let mut root = None;
+            if !met(&best) {
+                // Step towards the target until the torque error changes
+                // sign; the first step aims straight at it.
+                let up = fa < 0.0;
+                let mut step = (1.02 * fa.abs() / slope).clamp(1.0e-3, 0.15);
+                while fa.is_finite() {
+                    let b = (if up { a + step } else { a - step }).clamp(DA_MIN, da_max);
+                    if b == a {
+                        break; // the target lies beyond the bound
+                    }
+                    let fb = sample(b, &mut best);
+                    if fb.is_finite() {
+                        slope_now = Some((fb - fa) / (b - a));
+                    }
+                    if met(&best) || !fb.is_finite() {
+                        break;
+                    }
+                    if (fb < 0.0) != up {
+                        root = Some(
+                            optimize::brent(
+                                |da| sample(da, &mut best), (a, fa), (b, fb), tol, 1.0e-6, 24,
+                            )
+                            .0,
                         );
-                        return ((hd, err, t, q, alphas, chords, phis), true);
+                        break;
                     }
-                    // The sample may still bracket the target (its torque is
-                    // meaningful), but a non-physical state must not seed the
-                    // running best: it would block the honest samples.
-                    if physical(q, &cur, &state) {
-                        bst = Some((hd, err, t, q, alphas, chords, phis));
-                    }
-                    prev = Some((hd, q));
+                    (a, fa) = (b, fb);
+                    step = (2.0 * step).min(0.15);
                 }
             }
-
-            // Full bounded scan (including the hint if not already scanned),
-            // then bisection on the bracketing interval.
-            let mut cands: Vec<f64> = vec![DA_MIN, 0.5 * (DA_MIN + DA_MAX), DA_MAX];
-            if let Some(hd) = hint_da {
-                if (DA_MIN..=DA_MAX).contains(&hd) && !cands.contains(&hd) {
-                    cands.push(hd);
-                }
-            }
-            cands.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            for &da in &cands {
-                let (t, q, alphas, chords, g, phis, state) = eval(controls, da, elems, &cur);
-                cur = g;
-                let err = (q - q_target).abs() / q_target.max(1.0e-9);
-                if physical(q, &cur, &state) && better(err, t, &bst) {
-                    bst = Some((da, err, t, q, alphas, chords, phis));
-                }
-                if let Some((pd, pq)) = prev {
-                    if (pq < q_target && q >= q_target) || (pq >= q_target && q < q_target) {
-                        bracket = Some((pd, da));
-                    }
-                }
-                prev = Some((da, q));
-            }
-            if let Some((mut lo, mut hi)) = bracket {
-                for _ in 0..6 {
-                    let mid = 0.5 * (lo + hi);
-                    let (t, q, alphas, chords, g, phis, state) = eval(controls, mid, elems, &cur);
-                    cur = g;
-                    let err = (q - q_target).abs() / q_target.max(1.0e-9);
-                    if physical(q, &cur, &state) && better(err, t, &bst) {
-                        bst = Some((mid, err, t, q, alphas, chords, phis));
-                    }
-                    if q < q_target {
-                        lo = mid;
-                    } else {
-                        hi = mid;
+            // The torque closes on an unusable state (or the bound is one):
+            // walk from the closest usable state towards it.
+            if !met(&best) {
+                if let Some(from) = best.as_ref().map(|b| b.da) {
+                    let (mut ok, mut bad) = (from, root.unwrap_or(a));
+                    for _ in 0..5 {
+                        if (bad - ok).abs() < 1.0e-4 {
+                            break;
+                        }
+                        let mid = 0.5 * (ok + bad);
+                        sample(mid, &mut best);
+                        if best.as_ref().is_some_and(|b| b.da == mid) {
+                            ok = mid;
+                        } else {
+                            bad = mid;
+                        }
                     }
                 }
             }
-            *pg_r.borrow_mut() = cur.clone();
-            match bst {
-                Some((da, err, t, q, alphas, chords, phis)) => {
-                    ((da, err, t, q, alphas, chords, phis), err <= 0.05)
-                }
-                None => (
-                    (0.0, 1.0, 0.0, 0.0, Vec::new(), Vec::new(), Vec::new()),
-                    false,
-                ),
+            if let Some(b) = &best {
+                let slope = slope_now.filter(|s| (0.5..100.0).contains(s)).unwrap_or(slope);
+                *da_hint.borrow_mut() = (b.da, slope);
+                *pg.borrow_mut() = b.gamma.clone();
+            }
+            match best {
+                Some(b) if b.err <= tol => TorqueMatch::Met(b),
+                Some(b) => TorqueMatch::OutOfReach(b),
+                None => TorqueMatch::Unusable(least_defect),
             }
         };
 
-        let obj = |x: &[f64]| -> f64 {
-            let controls: Vec<f64> = (0..n_ctrl)
+        let controls_at = |x: &[f64]| -> Vec<f64> {
+            (0..n_ctrl)
                 .map(|k| CH_FLOOR * (cap_ctl[k] / CH_FLOOR).powf(x[k].clamp(0.0, 1.0)))
-                .collect();
-            let hint = *da_hint.borrow();
-            let ((da, err, t, q, _al, _ch, _ph), _reach) = {
-                let mut e = state.borrow_mut();
-                meet_torque(&controls, &mut e, &pg, hint)
-            };
-            *da_hint.borrow_mut() = Some(da);
+                .collect()
+        };
+        // The best blade seen that meets the torque.  It is the result even
+        // if one that misses the target scores better.
+        let best_met = RefCell::new(None::<(f64, Vec<f64>)>);
+        let obj = |x: &[f64]| -> f64 {
+            let matched = meet_torque(&controls_at(x), &mut state.borrow_mut(), TORQUE_TOL);
             pb.inc(1);
-            pb.set_message(format!("{}: T={:.3} Q={:.4}", label, t, q));
-            if hint.is_none() {
-                crate::dprintln!(
-                    "lift-line [{}] ctrl=[{}] da={:.3}: T={:.4} Q={:.4}",
-                    label,
-                    controls
-                        .iter()
-                        .map(|c| format!("{:.4}", c))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    da,
-                    t,
-                    q
-                );
+            let score = matched.score(q_target, &ideal);
+            if let TorqueMatch::Met(b) = &matched {
+                pb.set_message(format!("{}: T={:.3} Q={:.4}", label, b.t, b.q));
+                let mut best = best_met.borrow_mut();
+                if best.as_ref().is_none_or(|(s, _)| score < *s) {
+                    *best = Some((score, x.iter().map(|v| v.clamp(0.0, 1.0)).collect()));
+                }
             }
-            // Absorb the target torque exactly (1000*err dominates: a design
-            // that cannot absorb the demanded torque is not the operating
-            // point) and then maximise the resulting thrust — at the fixed
-            // shaft power Q·ω, thrust ⇔ efficiency.
-            1000.0 * err - t
+            score
         };
 
+        // The torque match leaves ~1e-4 of noise in the score: finer simplex
+        // steps than this only grind on it.
         let nm = optimize::NelderMead {
             maxiter: 120,
+            xatol: 2.0e-3,
+            fatol: 2.0e-4,
+            initial_step: Some(0.15),
             ..Default::default()
         };
         let bounds: Vec<Option<(f64, f64)>> = vec![Some((0.0, 1.0)); n_ctrl];
@@ -1409,7 +1466,8 @@ impl Prop {
         // and only the thickness law moved between the pipeline's two runs),
         // else the full chord — the torque-capable geometry.  When a seed
         // was used, a second run from the full chord anchors reachability,
-        // so the search cannot be trapped in a thin region.
+        // so the search cannot be trapped in a thin region.  The full chord
+        // is a corner of the box, so a mid-range start runs as well.
         let full_chord: Vec<f64> = vec![1.0; n_ctrl];
         let seeded: Vec<f64> = x0_seed
             .filter(|s| s.len() == n_ctrl)
@@ -1423,10 +1481,17 @@ impl Prop {
         {
             runs.push(full_chord);
         }
+        runs.push(vec![MID_START; n_ctrl]);
         let mut best_x: Vec<f64> = vec![1.0; n_ctrl];
         let mut best_f = f64::INFINITY;
         for x0 in runs {
             let (x, f) = nm.minimize(obj, &x0, &bounds);
+            crate::dprintln!(
+                "lift-line [{}] start [{}]: score {:.5}",
+                label,
+                x0.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join(" "),
+                f
+            );
             if f < best_f {
                 best_f = f;
                 best_x = x;
@@ -1454,127 +1519,51 @@ impl Prop {
                 break;
             }
         }
-        let _ = best_f;
+        if let Some((_, x)) = best_met.borrow_mut().take() {
+            best_x = x;
+        }
 
-        // Final measured candidate, seeded with the optimizer's converged
-        // `da` so the reported geometry is exactly the design the operating
-        // point evaluated as its best.  A cold full scan (hint=None) re-solves
-        // the candidates from a different Newton path and can land on another
-        // branch of the nonlinear system, reporting a *worse* torque match
-        // than the optimizer actually achieved; the warm check still falls
-        // back to the full scan if it does not meet the target.
+        // Measure the winner with a tighter torque match, so that the
+        // candidates compete on thrust at the same torque.
         let mut elements = std::mem::take(&mut *state.borrow_mut());
-        let controls: Vec<f64> = (0..n_ctrl)
-            .map(|k| CH_FLOOR * (cap_ctl[k] / CH_FLOOR).powf(best_x[k].clamp(0.0, 1.0)))
-            .collect();
-        let ((mut da, mut err, mut r_t, mut r_q, _al, mut chords, mut phis), _reach) = {
-            let hint = *da_hint.borrow();
-            meet_torque(&controls, &mut elements, &pg, hint)
+        let controls = controls_at(&best_x);
+        let (met, b) = match meet_torque(&controls, &mut elements, TORQUE_TOL_FINAL) {
+            TorqueMatch::Met(b) => (true, b),
+            TorqueMatch::OutOfReach(b) => (b.err <= TORQUE_TOL, b),
+            TorqueMatch::Unusable(_) => {
+                crate::dprintln!("lift-line camber {}: no usable design", label);
+                return None;
+            }
         };
-        if phis.len() != m {
-            crate::dprintln!(
-                "lift-line camber {}: no usable design (T={:.4}, err {:.3})",
-                label, r_t, err
-            );
-            return None;
-        }
-        // The warm hint's acceptance (err <= 3%) leaves the measured
-        // operating point up to a few percent off the target torque.
-        // Candidates must compete on the thrust at the *exact* target
-        // torque, so refine `da` with a bounded bisection around the warm
-        // value: the absorbed torque is monotone in `da`, and every solve
-        // warm-starts from the previous circulation, so the Newton path
-        // stays on the branch the optimizer converged on.
-        if err > 1.0e-3 && r_q > 0.0 {
-            let mut cur: Vec<f64> = pg.borrow().clone();
-            let (mut lo, mut hi) = (da, da);
-            let (mut q_lo, mut q_hi) = (r_q, r_q);
-            // Expand a bracket around the warm da until the absorbed torque
-            // straddles the target.
-            for _ in 0..7 {
-                if (q_lo - q_target) * (q_hi - q_target) <= 0.0 && lo < hi {
-                    break;
-                }
-                if q_hi < q_target && hi < DA_MAX {
-                    lo = hi;
-                    q_lo = q_hi;
-                    hi = (hi + 0.1).min(DA_MAX);
-                    let (_t2, q2, _a, _c, g2, _p, _u2) = eval(&controls, hi, &mut elements, &cur);
-                    cur = g2;
-                    q_hi = q2;
-                } else if q_lo > q_target && lo > DA_MIN {
-                    hi = lo;
-                    q_hi = q_lo;
-                    lo = (lo - 0.1).max(DA_MIN);
-                    let (_t2, q2, _a, _c, g2, _p, _u2) = eval(&controls, lo, &mut elements, &cur);
-                    cur = g2;
-                    q_lo = q2;
-                } else {
-                    break;
-                }
-            }
-            if (q_lo - q_target) * (q_hi - q_target) <= 0.0 {
-                let (mut l, mut h) = (lo, hi);
-                for _ in 0..14 {
-                    let mid = 0.5 * (l + h);
-                    let (t2, q2, _a, c2, g2, p2, u2) = eval(&controls, mid, &mut elements, &cur);
-                    cur = g2;
-                    let e2 = (q2 - q_target).abs() / q_target.max(1.0e-9);
-                    // Adopt the tighter sample only when it is physical
-                    // (positive torque, every station lifting, attached
-                    // flow): a warm-started Newton solve at some bisection
-                    // point can land on a brake-tip or unattached branch
-                    // whose total torque still matches, and the objective
-                    // must not reward that state.
-                    if e2 < err && physical(q2, &cur, &u2) {
-                        err = e2;
-                        da = mid;
-                        r_t = t2;
-                        r_q = q2;
-                        chords = c2;
-                        phis = p2;
-                    }
-                    if q2 <= q_target {
-                        l = mid;
-                    } else {
-                        h = mid;
-                    }
-                }
-            }
-        }
-        let unload = root_unload_ramp(rr, param.hub_radius);
-        for i in 0..m {
-            elements[i].set_twist(
-                phis[i]
-                    + (alpha_base[i] + da).clamp(-lift_line::ALPHA_MAX, lift_line::ALPHA_MAX)
-                        * unload[i],
-            );
-        }
-        let f = 1000.0 * err - r_t;
+        // Leave the elements on the adopted state, not the last sample.
+        eval(&controls, b.da, &mut elements, &b.gamma);
+        let chords: Vec<f64> = elements.iter().map(|be| be.foil.borrow().chord()).collect();
+        let f = design_score(b.t, b.q, q_target, &ideal);
         crate::dprintln!(
-            "lift-line camber {}: T={:.4} Q={:.4} (err {:.2}%, obj {:.4})",
-            label, r_t, r_q, 100.0 * err, f
+            "lift-line camber {}: T={:.4} Q={:.4} (err {:.2}%{}, score {:.5}) da={:.3} of {:.3}, x=[{}]",
+            label,
+            b.t,
+            b.q,
+            100.0 * b.err,
+            if met { "" } else { ", torque out of reach" },
+            f,
+            b.da,
+            da_max,
+            best_x.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(" ")
         );
-        // The adopted state's own circulation: re-solve it on the warm
-        // branch (the last bisection sample moved `pg` past it) so the
-        // outcome carries the design branch's seed for the exported
-        // blade's verification.
-        let gamma = {
-            let cur = pg.borrow().clone();
-            let (_t3, _q3, _a3, _c3, g3, _p3, _u3) = eval(&controls, da, &mut elements, &cur);
-            g3
-        };
         Some(PassOutcome {
             f,
-            q: r_q,
-            t: r_t,
+            met,
+            q: b.q,
+            t: b.t,
             label: label.to_string(),
-            da,
+            da: b.da,
             alpha_base: alpha_base.to_vec(),
-            phis,
+            alpha_limit: alpha_limit.to_vec(),
+            phis: b.phis,
             chords,
             camber_dist: camber_dist.to_vec(),
-            gamma,
+            gamma: b.gamma,
             design_x: best_x,
         })
     }
@@ -1681,6 +1670,7 @@ impl Prop {
             Vec::with_capacity(cambers.len() + 2);
         let mut raw_alphas: Vec<Vec<f64>> = Vec::with_capacity(cambers.len());
         let mut lds: Vec<Vec<f64>> = Vec::with_capacity(cambers.len());
+        let mut stalls: Vec<Vec<Option<f64>>> = Vec::with_capacity(cambers.len());
         let seed_pb = ProgressBar::new((rows.len() * m) as u64);
         seed_pb.set_style(
             ProgressStyle::with_template(
@@ -1692,6 +1682,7 @@ impl Prop {
             seed_pb.set_message(format!("m={:.2}", m_c));
             let mut alpha_raw: Vec<f64> = Vec::with_capacity(m);
             let mut ld_row: Vec<f64> = Vec::with_capacity(m);
+            let mut stall_row: Vec<Option<f64>> = Vec::with_capacity(m);
             for (f, vv) in row {
                 let mut fs =
                     FoilSimulator::new(Rc::new(RefCell::new(f.clone())), self.store.clone());
@@ -1701,6 +1692,7 @@ impl Prop {
                 let (a, l) = Self::best_ld::<FoilFamily>(&fs, *vv);
                 alpha_raw.push(a);
                 ld_row.push(l);
+                stall_row.push(fs.max_lift_alpha(*vv));
                 seed_pb.inc(1);
             }
             // The raw best-L/D angles are jagged station-to-station: quantised to
@@ -1717,8 +1709,16 @@ impl Prop {
             // design out of the negative-lift flow branch entirely.
             let alpha_base: Vec<f64> =
                 smooth_alpha_curve(&rr, &alpha_raw).iter().map(|&a| a.max(0.0)).collect();
-            seeds.push((format!("m={:.2}", m_c), vec![m_c; m], alpha_base, None));
+            let alpha_limit = attack_limits(&rr, &alpha_base, &stall_row);
+            seeds.push(PassSeed {
+                label: format!("m={:.2}", m_c),
+                camber: vec![m_c; m],
+                alpha_base,
+                alpha_limit,
+                start: None,
+            });
             raw_alphas.push(alpha_raw);
+            stalls.push(stall_row);
             lds.push(ld_row);
         }
         seed_pb.finish();
@@ -1753,7 +1753,15 @@ impl Prop {
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            seeds.push(("m(r) per-station".into(), m_dist, alpha_base, None));
+            let stall_row: Vec<Option<f64>> = (0..m).map(|i| stalls[winners[i]][i]).collect();
+            let alpha_limit = attack_limits(&rr, &alpha_base, &stall_row);
+            seeds.push(PassSeed {
+                label: "m(r) per-station".into(),
+                camber: m_dist,
+                alpha_base,
+                alpha_limit,
+                start: None,
+            });
         }
 
         // The previous operating point's winning design re-competes as the
@@ -1766,24 +1774,24 @@ impl Prop {
                 && prev.alpha_base.len() == m
                 && prev.design_x.len() == n_ctrl
             {
-                let alpha_base: Vec<f64> = prev.alpha_base.iter().map(|&a| a.max(0.0)).collect();
                 seeds.insert(
                     0,
-                    (
-                        "prev".to_string(),
-                        prev.camber_dist.clone(),
-                        alpha_base,
-                        Some(prev.design_x.clone()),
-                    ),
+                    PassSeed {
+                        label: "prev".to_string(),
+                        camber: prev.camber_dist.clone(),
+                        alpha_base: prev.alpha_base.clone(),
+                        alpha_limit: prev.alpha_limit.clone(),
+                        start: Some(prev.design_x.clone()),
+                    },
                 );
             }
         }
 
         // --- One full design pass per candidate, in parallel --------------
         // The passes are independent (separate elements, attack angles and
-        // warm state), so they run on scoped threads; the best objective
-        // (`1000*err - thrust` — the same one the optimizer minimises) wins,
-        // so camber competes with chord shape on equal terms.
+        // warm state), so they run on scoped threads; the best score (the
+        // one the optimizer minimises, see [`design_score`]) wins, so camber
+        // competes with chord shape on equal terms.
         let param = &self.param;
         let law = self.mech_thickness_law.as_ref();
         let store = self.store.clone();
@@ -1808,7 +1816,7 @@ impl Prop {
             thread::scope(|s| {
                 let handles: Vec<_> = seeds
                     .into_iter()
-                    .map(|(label, camber_dist, alpha_base, x0_seed)| {
+                    .map(|seed| {
                         let (store, rr, ref_r, cap_ctl, infl) =
                             (&store, &rr, &ref_r, &cap_ctl, &infl);
                         let eval_pb = &eval_pb;
@@ -1830,10 +1838,11 @@ impl Prop {
                                 q_target,
                                 n_ctrl,
                                 s_cap,
-                                &label,
-                                &camber_dist,
-                                &alpha_base,
-                                x0_seed.as_deref(),
+                                &seed.label,
+                                &seed.camber,
+                                &seed.alpha_base,
+                                &seed.alpha_limit,
+                                seed.start.as_deref(),
                                 eval_pb,
                             )
                         })
@@ -1849,7 +1858,7 @@ impl Prop {
             // No thread support (wasm) or a single core: the candidate
             // passes run inline, in seed order.  Identical results — the
             // passes are independent by construction.
-            for (label, camber_dist, alpha_base, x0_seed) in seeds {
+            for seed in seeds {
                 if let Some(o) = Self::run_design_pass(
                     param,
                     law,
@@ -1867,10 +1876,11 @@ impl Prop {
                     q_target,
                     n_ctrl,
                     s_cap,
-                    &label,
-                    &camber_dist,
-                    &alpha_base,
-                    x0_seed.as_deref(),
+                    &seed.label,
+                    &seed.camber,
+                    &seed.alpha_base,
+                    &seed.alpha_limit,
+                    seed.start.as_deref(),
                     &eval_pb,
                 ) {
                     outcomes.push(o);
@@ -1879,9 +1889,10 @@ impl Prop {
         }
         eval_pb.finish();
 
+        // Any design that meets the torque beats any that does not.
         let mut win = match outcomes
             .into_iter()
-            .min_by(|a, b| a.f.partial_cmp(&b.f).unwrap())
+            .min_by(|a, b| b.met.cmp(&a.met).then(a.f.total_cmp(&b.f)))
         {
             Some(w) => w,
             // No candidate produced a usable design (every pass failed to
@@ -1983,14 +1994,7 @@ impl Prop {
              elems: &mut Vec<BladeElement<FoilFamily>>,
              seed: &[f64]|
              -> (lift_line::LiftLineResult, Vec<f64>) {
-                let alphas: Vec<f64> = win
-                    .alpha_base
-                    .iter()
-                    .zip(&unload)
-                    .map(|(&ab, &w)| {
-                        (ab + da).clamp(-lift_line::ALPHA_MAX, lift_line::ALPHA_MAX) * w
-                    })
-                    .collect();
+                let alphas = attack_angles(&win.alpha_base, &win.alpha_limit, da, &unload);
                 let stations: Vec<lift_line::Station> = (0..m)
                     .map(|i| lift_line::Station {
                         r: rr[i],
@@ -2013,18 +2017,13 @@ impl Prop {
             };
         // The exported flow must also be *attached*: outside the inner hub
         // zone the inflow angle and the induced axial velocity cannot blow
-        // up (see [`flow_phi_sane`], [`flow_ui_sane`]) — the wake model's
+        // up (see [`induction_excess`]) — the wake model's
         // small-perturbation assumption is gone past those bounds and the
         // solved state (huge phi, wild exported twists) is not a physical
         // loading.
-        let physical = |r: &lift_line::LiftLineResult| -> bool {
-            r.converged
-                && r.torque.is_finite()
-                && r.torque > 0.0
-                && r.gamma.iter().all(|&x| x.is_finite() && x >= -1.0e-9)
-                && circulation_smooth(&r.gamma)
-                && flow_ui_sane(&r.u_i, &rr, u_0, omega)
-        };
+        let physical =
+            |r: &lift_line::LiftLineResult| -> bool { state_defect(r, &rr, u_0, omega) == 0.0 };
+        let da_max = largest_offset(&win.alpha_base, &win.alpha_limit);
         let target = q_target.max(1.0e-9);
         // Solve the exported spline's scale so the smoothed blade absorbs
         // exactly the target torque: the scale is the spline's one free
@@ -2089,11 +2088,11 @@ impl Prop {
                         break;
                     }
                     if ((q_hi.is_finite() && q_hi < q_target) || !q_hi.is_finite())
-                        && hi < DA_MAX
+                        && hi < da_max
                     {
                         lo = hi;
                         q_lo = q_hi;
-                        hi = (hi + 0.02).min(DA_MAX);
+                        hi = (hi + 0.02).min(da_max);
                         let (r2, _a2, ok) = sample(hi, elems);
                         q_hi = if ok { r2.torque } else { f64::INFINITY };
                     } else if ((q_lo.is_finite() && q_lo > q_target) || !q_lo.is_finite())
@@ -2210,17 +2209,8 @@ impl Prop {
         // settle on a spurious circulation-spike branch that the
         // optimizer's warm-started path never visits; that branch must not
         // become the exported blade.
-        let warm_twist = |da: f64| -> Vec<f64> {
-            win.alpha_base
-                .iter()
-                .zip(&unload)
-                .map(|(&ab, &w)| {
-                    (ab + da).clamp(-lift_line::ALPHA_MAX, lift_line::ALPHA_MAX) * w
-                })
-                .collect()
-        };
         let (q, t) = if !exported {
-            let warm_alphas = warm_twist(win.da);
+            let warm_alphas = attack_angles(&win.alpha_base, &win.alpha_limit, win.da, &unload);
             for (i, be) in elements.iter_mut().enumerate() {
                 be.set_twist(win.phis[i] + warm_alphas[i]);
             }
@@ -2431,29 +2421,23 @@ fn unmatched_warning(rpm: f64, q_target: f64, q: f64, t: f64) -> String {
     )
 }
 
-/// True when the circulation profile is smooth: no station carries a
-/// spurious spike.  A converged discrete solve can sit on a root where one
-/// station holds several times its neighbours' circulation (seen up to ~9x
-/// on low-aspect-ratio blades at 30+ stations): the largest bound
-/// circulation may not exceed [`CIRC_SPIKE_RATIO`] times the second
-/// largest, which is far above any smooth loading (those peak at ~1.5x).
-/// Such states distort the induced inflow and the exported twist, so they
-/// are rejected wherever the brake branches are.
-fn circulation_smooth(gamma: &[f64]) -> bool {
-    if gamma.len() < 3 {
-        return true;
-    }
+/// The ratio of the largest to the second largest circulation, over the
+/// largest a smooth loading may have ([`CIRC_SPIKE_RATIO`]): above 1 a station
+/// carries a spurious spike.  A converged discrete solve can sit on a root
+/// where one station holds several times its neighbours' circulation (seen up
+/// to ~9x on low-aspect-ratio blades at 30+ stations), far above any smooth
+/// loading (those peak at ~1.5x).  Such states distort the induced inflow and
+/// the exported twist, so they are rejected wherever the brake branches are.
+fn circulation_spike(gamma: &[f64]) -> f64 {
     let mut s: Vec<f64> = gamma.iter().copied().filter(|g| g.is_finite()).collect();
     if s.len() < 3 {
-        return true;
+        return 0.0;
     }
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let largest = *s.last().unwrap();
-    let second = s[s.len() - 2];
-    largest <= CIRC_SPIKE_RATIO * second.max(1.0e-9) + 1.0e-6
+    s.sort_by(f64::total_cmp);
+    s[s.len() - 1] / (CIRC_SPIKE_RATIO * s[s.len() - 2].max(1.0e-9) + 1.0e-6)
 }
 
-/// [`circulation_smooth`]'s largest/second-largest ratio bound.
+/// [`circulation_spike`]'s largest/second-largest ratio bound.
 const CIRC_SPIKE_RATIO: f64 = 4.0;
 
 /// The thrust `t` split over equally spaced stations as uniform disk loading
@@ -2463,24 +2447,79 @@ fn uniform_disk_loads(rr: &[f64], t: f64) -> Vec<f64> {
     rr.iter().map(|r| t * r / sum).collect()
 }
 
-/// The parts of a circulation solve that decide whether it is usable.
-struct SolveState {
-    /// Induced axial velocity per station (m/s).
-    u_i: Vec<f64>,
-    /// See [`lift_line::LiftLineResult::converged`].
-    converged: bool,
+/// Attached-flow check on the solved induced axial velocity (m/s): the
+/// largest `|u_i|` outside the hub zone, over the most it may be of the local
+/// speed ([`lift_line::UI_RATIO_MAX`]).  Above 1 the flow is not attached.
+fn induction_excess(u_i: &[f64], rr: &[f64], u_0: f64, omega: f64) -> f64 {
+    let hub_zone = lift_line::hub_zone_radius(rr[0], rr[rr.len() - 1]);
+    u_i.iter()
+        .zip(rr)
+        .filter(|(_, &r)| r >= hub_zone)
+        .map(|(ui, r)| ui.abs() / (lift_line::UI_RATIO_MAX * (u_0 + omega * r) + 1.0e-6))
+        .fold(0.0, f64::max)
 }
 
-/// Attached-flow check on the solved induced axial velocity (m/s): outside
-/// the hub zone, `|u_i|` may not approach the local rotational speed.
-fn flow_ui_sane(u_i: &[f64], rr: &[f64], u_0: f64, omega: f64) -> bool {
-    if u_i.len() != rr.len() {
-        return true;
+/// How far a solved state is from being usable: 0 for a usable one, else a
+/// sum over the reasons it is rejected, each between 0 and 1 plus how badly
+/// it fails.  A usable state converged, absorbs torque, has no braking
+/// station, no circulation spike and attached flow.
+fn state_defect(r: &lift_line::LiftLineResult, rr: &[f64], u_0: f64, omega: f64) -> f64 {
+    if !r.torque.is_finite() || !r.gamma.iter().all(|g| g.is_finite()) {
+        return 10.0;
     }
-    let hub_zone = lift_line::hub_zone_radius(rr[0], rr[rr.len() - 1]);
-    u_i.iter().zip(rr.iter()).all(|(&ui, &ri)| {
-        ri < hub_zone || ui.abs() <= lift_line::UI_RATIO_MAX * (u_0 + omega * ri) + 1.0e-6
-    })
+    let grade = |x: f64| if x.is_nan() { 1.0 } else { x.max(0.0) / (1.0 + x.max(0.0)) };
+    let mut defect = 0.0;
+    if !r.converged {
+        defect += 1.0 + grade(r.residual);
+    }
+    if r.torque <= 0.0 {
+        defect += 1.0;
+    }
+    let lowest = r.gamma.iter().copied().fold(0.0, f64::min);
+    if lowest < -1.0e-9 {
+        let peak = r.gamma.iter().fold(0.0f64, |a, g| a.max(g.abs()));
+        defect += grade(-lowest / peak);
+    }
+    for excess in [circulation_spike(&r.gamma), induction_excess(&r.u_i, rr, u_0, omega)] {
+        if excess.is_nan() || excess > 1.0 {
+            defect += grade(excess - 1.0);
+        }
+    }
+    defect
+}
+
+/// A usable state of a candidate blade.
+struct Matched {
+    /// Attack offset (rad) over the best-L/D angles.
+    da: f64,
+    /// Relative torque error.
+    err: f64,
+    t: f64,
+    q: f64,
+    gamma: Vec<f64>,
+    phis: Vec<f64>,
+}
+
+/// What looking for a blade's target torque led to.
+enum TorqueMatch {
+    /// The blade absorbs the target torque.
+    Met(Matched),
+    /// It cannot; this is its usable state closest to the target.
+    OutOfReach(Matched),
+    /// It has no usable state; the smallest [`state_defect`] found.
+    Unusable(f64),
+}
+
+impl TorqueMatch {
+    /// The value the search minimises, finite and ordered in every case.
+    fn score(&self, q_target: f64, ideal: &IdealDisk) -> f64 {
+        match self {
+            TorqueMatch::Met(b) | TorqueMatch::OutOfReach(b) => {
+                design_score(b.t, b.q, q_target, ideal)
+            }
+            TorqueMatch::Unusable(defect) => SCORE_UNUSABLE + defect.min(1.0e3),
+        }
+    }
 }
 
 /// Piecewise-linear interpolation (scipy `interp1d(x, y, "linear")`).
@@ -2619,25 +2658,34 @@ fn compose_camber(rr: &[f64], lds: &[Vec<f64>], candidates: &[f64]) -> (Vec<f64>
     (m_dist, winners)
 }
 
-/// One lifting-line camber candidate seed: (label, per-station camber,
-/// per-station smoothed best-L/D attack angles floored at zero lift,
-/// warm-start controls for the first Nelder-Mead run — `Some` only for the
-/// previous operating point's incumbent design, see [`Prop::prev_win`]).
-type PassSeed = (String, Vec<f64>, Vec<f64>, Option<Vec<f64>>);
+/// One lifting-line camber candidate to run a design pass on.
+struct PassSeed {
+    label: String,
+    /// Camber per station.
+    camber: Vec<f64>,
+    /// Smoothed best-L/D attack angle per station, floored at zero lift.
+    alpha_base: Vec<f64>,
+    /// Largest attack angle per station (see [`attack_limits`]).
+    alpha_limit: Vec<f64>,
+    /// Warm-start controls for the first Nelder-Mead run: only for the
+    /// previous operating point's incumbent design (see [`Prop::prev_win`]).
+    start: Option<Vec<f64>>,
+}
 
-/// One camber candidate's converged design pass: the objective the
-/// candidates compete on (`f = 1000*err - thrust`, i.e. absorb the target
-/// torque exactly — err is the relative torque error — then maximise the
-/// thrust at that torque), the measured operating point and the per-station
-/// geometry.  Plain data so the passes can run on worker threads; the
-/// caller rebuilds the winning blade elements from it.
+/// One camber candidate's converged design pass: its [`design_score`], the
+/// measured operating point and the per-station geometry.  Plain data so the
+/// passes can run on worker threads; the caller rebuilds the winning blade
+/// elements from it.
 struct PassOutcome {
     f: f64,
+    /// Whether the design meets the torque target.
+    met: bool,
     q: f64,
     t: f64,
     label: String,
     da: f64,
     alpha_base: Vec<f64>,
+    alpha_limit: Vec<f64>,
     phis: Vec<f64>,
     chords: Vec<f64>,
     camber_dist: Vec<f64>,
@@ -2670,6 +2718,104 @@ mod tests {
         assert!(over.contains("(200.8% of the target)"), "{over}");
         let under = unmatched_warning(2975.0, 14.0481, 5.8831, 40.0);
         assert!(under.contains("(41.9% of the target)"), "{under}");
+    }
+
+    #[test]
+    fn ideal_disk_takes_the_whole_shaft_power() {
+        let (power, radius) = (4376.0, 0.35);
+        let two_rho_a = 2.0 * lift_line::RHO * std::f64::consts::PI * radius * radius;
+        for u_0 in [0.0, 5.0, 25.0, 60.0] {
+            let disk = IdealDisk::new(power, u_0, radius);
+            let v = -0.5 * u_0 + (0.25 * u_0 * u_0 + disk.thrust / two_rho_a).sqrt();
+            assert!((disk.thrust * (u_0 + v) / power - 1.0).abs() < 1.0e-9);
+            // The exponent is the slope of ln(thrust) against ln(power).
+            let up = IdealDisk::new(power * 1.001, u_0, radius);
+            let slope = (up.thrust / disk.thrust).ln() / 1.001_f64.ln();
+            assert!((slope - disk.exponent).abs() < 1.0e-3, "{slope} vs {}", disk.exponent);
+        }
+        assert!((IdealDisk::new(power, 0.0, radius).exponent - 2.0 / 3.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn design_score_ranks_blades_by_thrust_at_the_torque() {
+        // turnigy_CA_120's operating point.
+        let q_target = 14.048;
+        let ideal = IdealDisk::new(q_target * 311.5, 25.0, 0.35);
+        let score = |t: f64, q: f64| design_score(t, q, q_target, &ideal);
+        // At the target torque more thrust wins, whatever is left of the
+        // torque error within the tolerance.
+        assert!(score(80.0, q_target) < score(79.0, q_target));
+        assert!(score(80.0, q_target * 0.9985) < score(79.5, q_target * 1.0015));
+        // Regression: of these two blades short of the torque, the one with
+        // more thrust from less torque lost, ranked by its torque error.
+        assert!(score(99.76, 12.38) < score(81.20, 13.18));
+        // Missing the target never pays, even at the best possible rate: an
+        // ideal rotor's thrust follows its power.
+        let mut last = score(ideal.thrust, q_target);
+        for miss in [0.01, 0.05, 0.2, 0.5, 2.0] {
+            let over = IdealDisk::new(q_target * (1.0 + miss) * 311.5, 25.0, 0.35).thrust;
+            let s = score(over, q_target * (1.0 + miss));
+            assert!(s > last, "{miss}: {s} vs {last}");
+            last = s;
+        }
+    }
+
+    #[test]
+    fn unusable_blades_score_finite_and_ordered() {
+        let rr: Vec<f64> = (0..10).map(|i| 0.01 + 0.01 * i as f64).collect();
+        let (u_0, omega, q_target) = (5.0, 1000.0, 0.05);
+        let ideal = IdealDisk::new(q_target * omega, u_0, 0.1);
+        let good = lift_line::LiftLineResult {
+            gamma: vec![0.1; 10],
+            u_i: vec![3.0; 10],
+            torque: 0.04,
+            thrust: 1.0,
+            converged: true,
+            ..Default::default()
+        };
+        assert_eq!(state_defect(&good, &rr, u_0, omega), 0.0);
+        let bad = |change: &dyn Fn(&mut lift_line::LiftLineResult)| {
+            let mut r = good.clone();
+            change(&mut r);
+            state_defect(&r, &rr, u_0, omega)
+        };
+        // Every kind of rejection is graded: worse states score higher.
+        let pairs = [
+            (bad(&|r| r.gamma[5] = -0.01), bad(&|r| r.gamma[5] = -0.05)),
+            (bad(&|r| r.gamma[5] = 0.5), bad(&|r| r.gamma[5] = 2.0)),
+            (bad(&|r| r.u_i[9] = 150.0), bad(&|r| r.u_i[9] = 900.0)),
+            (
+                bad(&|r| (r.converged, r.residual) = (false, 0.01)),
+                bad(&|r| (r.converged, r.residual) = (false, 0.8)),
+            ),
+        ];
+        for (k, (mild, severe)) in pairs.iter().enumerate() {
+            assert!(*mild > 0.0 && mild < severe, "pair {k}: {mild} {severe}");
+        }
+        assert!(bad(&|r| r.gamma[3] = f64::NAN).is_finite());
+        // They rank behind every usable blade, however far off its torque.
+        let far = design_score(0.01, 1.0e6, q_target, &ideal);
+        let scores: Vec<f64> = [0.1, 0.5, 3.0]
+            .iter()
+            .map(|&d| TorqueMatch::Unusable(d).score(q_target, &ideal))
+            .collect();
+        assert!(far < scores[0] && scores[0] < scores[1] && scores[1] < scores[2]);
+        assert!(TorqueMatch::Unusable(f64::INFINITY).score(q_target, &ideal).is_finite());
+    }
+
+    #[test]
+    fn attack_angles_stop_at_the_sections_maximum_lift() {
+        let rr: Vec<f64> = (0..6).map(|i| 0.02 * (i + 1) as f64).collect();
+        let base = vec![0.05; 6];
+        let limit = attack_limits(&rr, &base, &[Some(0.14); 6]);
+        let da_max = largest_offset(&base, &limit);
+        assert!((da_max - 0.09).abs() < 1.0e-9);
+        for a in attack_angles(&base, &limit, da_max + 0.2, &[1.0; 6]) {
+            assert!((a - 0.14).abs() < 1.0e-9);
+        }
+        // Without a simulated polar the margin over best L/D applies.
+        let limit = attack_limits(&rr, &base, &[None; 6]);
+        assert!((largest_offset(&base, &limit) - DA_MAX_UNSIMULATED).abs() < 1.0e-9);
     }
 
     #[test]

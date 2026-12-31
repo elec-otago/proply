@@ -4,9 +4,7 @@
 //!
 //! The Python version drives these objectives with scipy SLSQP/COBYLA; this
 //! port uses a box-constrained Nelder-Mead (scipy-compatible initial
-//! simplex, candidate points projected onto the bounds).  All constraints
-//! in `bem_iterate` / `optimize_all` are simple variable bounds, so
-//! projection is exact.
+//! simplex, bounds enforced with a penalty; see [`NelderMead`]).
 //!
 //! The Buhl (2005) turbulent-wake thrust-coefficient relation
 //! ([`ct_buhl`], [`a_buhl`]) is also implemented as a momentum-model tool.
@@ -288,10 +286,13 @@ fn rel_residual(x: f64, y: f64) -> f64 {
 /// Constraints are enforced with a quadratic penalty rather than candidate
 /// projection: projecting the simplex onto a bound collapses it (the exact
 /// failure scipy's bound handling exhibits on these objectives), while the
-/// penalty keeps the unconstrained simplex healthy.  All proply optima are
-/// interior, so the penalty is zero at the solution and the result is exact.
-/// The initial simplex follows scipy's default (0.05 * x0 per axis, or
-/// 0.00025 where x0 is zero).
+/// penalty keeps the unconstrained simplex healthy.  The reported point is
+/// clamped into the box and its value is the unpenalised objective, so an
+/// optimum on a bound (many chord controls end on their cap) is reported
+/// exactly.  The initial simplex follows scipy's default (0.05 * x0 per
+/// axis, or 0.00025 where x0 is zero) unless [`NelderMead::initial_step`] is
+/// set, and always steps to the inside of a bound: a vertex outside carries
+/// the penalty, and the first moves would only escape it.
 pub struct NelderMead {
     pub maxiter: usize,
     pub xatol: f64,
@@ -309,6 +310,9 @@ pub struct NelderMead {
     /// objective the spread falls with the size (spread ~ size^2 near a
     /// minimum), so this never fires there.  Zero disables it.
     pub plateau_halvings: usize,
+    /// Initial simplex step on bounded axes, as a fraction of the box width
+    /// (`None` = the scipy default).
+    pub initial_step: Option<f64>,
 }
 
 impl Default for NelderMead {
@@ -319,6 +323,7 @@ impl Default for NelderMead {
             fatol: 1e-7,
             penalty: 1.0e6,
             plateau_halvings: 4,
+            initial_step: None,
         }
     }
 }
@@ -357,12 +362,20 @@ impl NelderMead {
             }
         };
 
-        // Initial simplex (scipy default).
+        // Initial simplex, inside the box (see the struct docs).
         let mut simplex: Vec<(Vec<f64>, f64)> = Vec::with_capacity(n + 1);
         let x0v = x0.to_vec();
         simplex.push((x0v.clone(), fpen(&x0v)));
         for i in 0..n {
-            let step = if x0[i] != 0.0 { 0.05 * x0[i] } else { 0.00025 };
+            let mut step = if x0[i] != 0.0 { 0.05 * x0[i] } else { 0.00025 };
+            if let Some((lo, hi)) = bounds[i] {
+                if let Some(fraction) = self.initial_step {
+                    step = fraction * (hi - lo);
+                }
+                if x0[i] + step > hi || x0[i] + step < lo {
+                    step = -step;
+                }
+            }
             let mut xi = x0v.clone();
             xi[i] += step;
             simplex.push((xi.clone(), fpen(&xi)));
@@ -489,6 +502,67 @@ impl NelderMead {
         let fbest = f(&x);
         (x, fbest)
     }
+}
+
+/// Brent's method: a root of `f` between `a` and `b`, given as `(x, f(x))`
+/// pairs whose values have opposite signs.  Stops when `|f| <= ftol`, when
+/// the bracket is narrower than `xtol`, or after `maxiter` evaluations, and
+/// returns the best `(x, f(x))` seen.  A non-finite value ends the search.
+pub fn brent<F: FnMut(f64) -> f64>(
+    mut f: F,
+    a: (f64, f64),
+    b: (f64, f64),
+    ftol: f64,
+    xtol: f64,
+    maxiter: usize,
+) -> (f64, f64) {
+    let ((mut a, mut fa), (mut b, mut fb)) = (a, b);
+    if fa.abs() < fb.abs() {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut fa, &mut fb);
+    }
+    let (mut c, mut fc) = (a, fa);
+    let mut d = a;
+    let mut bisected = true;
+    for _ in 0..maxiter {
+        if fb.abs() <= ftol || (b - a).abs() <= xtol {
+            break;
+        }
+        // Inverse quadratic interpolation, or the secant while two of the
+        // three points coincide.
+        let mut s = if fa != fc && fb != fc {
+            a * fb * fc / ((fa - fb) * (fa - fc))
+                + b * fa * fc / ((fb - fa) * (fb - fc))
+                + c * fa * fb / ((fc - fa) * (fc - fb))
+        } else {
+            b - fb * (b - a) / (fb - fa)
+        };
+        // Bisect when the step leaves the bracket or stops shrinking fast.
+        let edge = 0.25 * (3.0 * a + b);
+        let last = if bisected { (b - c).abs() } else { (c - d).abs() };
+        bisected = !(s > edge.min(b) && s < edge.max(b))
+            || (s - b).abs() >= 0.5 * last
+            || last < xtol;
+        if bisected {
+            s = 0.5 * (a + b);
+        }
+        let fs = f(s);
+        if !fs.is_finite() {
+            break;
+        }
+        d = c;
+        (c, fc) = (b, fb);
+        if (fa < 0.0) != (fs < 0.0) {
+            (b, fb) = (s, fs);
+        } else {
+            (a, fa) = (s, fs);
+        }
+        if fa.abs() < fb.abs() {
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut fa, &mut fb);
+        }
+    }
+    (b, fb)
 }
 
 /// `optimize.bem_iterate`: solve for (dv, a_prime) at a fixed twist.
@@ -626,6 +700,44 @@ mod tests {
         assert!((x[0] - 1.0).abs() < 1e-4, "x0 {}", x[0]);
         assert!((x[1] - 1.0).abs() < 1e-4, "x1 {}", x[1]);
         assert!(f < 1e-8, "f {}", f);
+    }
+
+    #[test]
+    fn nelder_mead_starts_inside_its_bounds() {
+        // Regression: a start on a bound put the first simplex outside it,
+        // where the penalty hides the objective.
+        for initial_step in [None, Some(0.15)] {
+            let outside = std::cell::Cell::new(0);
+            let nm = NelderMead { maxiter: 0, initial_step, ..Default::default() };
+            nm.minimize(
+                |x| {
+                    if x.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                        outside.set(outside.get() + 1);
+                    }
+                    x[0] + x[1]
+                },
+                &[1.0, 0.0],
+                &[Some((0.0, 1.0)), Some((0.0, 1.0))],
+            );
+            assert_eq!(outside.get(), 0, "step {initial_step:?}");
+        }
+    }
+
+    #[test]
+    fn brent_finds_bracketed_roots() {
+        let mut calls = 0;
+        let mut f = |x: f64| {
+            calls += 1;
+            x.powi(3) - 2.0
+        };
+        let (fa, fb) = (f(0.0), f(3.0));
+        let (x, _) = brent(&mut f, (0.0, fa), (3.0, fb), 1.0e-10, 0.0, 60);
+        assert!((x - 2.0_f64.cbrt()).abs() < 1.0e-9, "{x}");
+        assert!(calls < 16, "{calls} evaluations");
+        // A step has no root: the bracket closes on it.
+        let step = |x: f64| if x < 0.3 { -1.0 } else { 1.0 };
+        let (x, _) = brent(step, (1.0, 1.0), (0.0, -1.0), 1.0e-6, 1.0e-6, 60);
+        assert!((x - 0.3).abs() < 1.0e-5, "{x}");
     }
 
     #[test]
