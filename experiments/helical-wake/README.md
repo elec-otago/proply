@@ -1,0 +1,46 @@
+# Wake models against measured propellers
+
+Does a helical vortex wake predict thrust and power better than independent
+annuli with Prandtl's tip loss?  **No, once the section drag is corrected.**
+
+Blades: the DA4002 and DA4022 (9 in, 2-4 blades, SDA1075 section) from the
+[UIUC propeller database](https://m-selig.ae.illinois.edu/props/volume-2/propDB-volume-2.html),
+described in [Deters, Ananda and Selig 2014](https://m-selig.ae.illinois.edu/pubs/DetersAnandaSelig-2014-AIAA-2014-2151.pdf).
+`sda1075.txt` is that paper's table 4.  All models use the same rust-foil polars.
+
+## Result
+
+Each blade is turned in pitch until it gives the measured thrust; the table is
+the mean absolute error of the power it then absorbs.  One blade at rest
+(DA4002, 6.75 in pitch) could not be matched by any model and is left out.
+
+| Model | Static, 5 cases | Forward flight, 18 cases |
+|---|---|---|
+| Lifting line of 2027-01-01 (`STACK_SCALE = 4.3`) | 4.1% | 3.9% |
+| Independent annuli | 9.0% | 3.7% |
+| Independent annuli, Prandtl's `F` on axial and swirl | 3.5% | 2.8% |
+| Helical vortices, no contraction | 13.2% | 2.8% |
+| Helical vortices, contracting to 0.90 R | 9.7% | not run |
+| Helical vortices, contracting to 0.78 R (Landgrebe) | 9.0% | not run |
+
+The section drag is multiplied by 1.4 here.  Without that every model absorbs
+9-11% too little power in forward flight, where induced losses are small.  The
+factor was fitted on forward flight only, and is the largest one tried.  Its
+cause is not known: printed blades, tunnel turbulence or the polars.
+
+With uncorrected drag the helical wake looked best at rest (3% mean error in
+figure of merit, `compare.py`): its excess induced loss hid the missing drag.
+With contraction the answer runs from +9% to -9% with the radius assumed.
+
+## Files
+
+| File | |
+|---|---|
+| `wake.py` | the models; run alone it checks the helical wake against momentum theory |
+| `cruise.py DATA POLARS [CASES]` | power at the measured thrust, all models; writes the case list |
+| `drag.py DATA POLARS` | fits the drag factor on forward flight, judges the static runs |
+| `contract.py DATA POLARS [1.4]` | static runs with contraction |
+| `compare.py`, `sens.py` | first comparison, at the nominal twist (`UIUC` and `POLARS` in the environment) |
+| `wake_check.rs` | the Rust lifting line on the same cases, and the polar export; copy to `proply-rs/examples` |
+
+`DATA` is a folder with the database's `da40*` text files.
