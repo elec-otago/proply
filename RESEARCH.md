@@ -38,12 +38,32 @@ lift coefficients of 0.2-0.8:
 
 Bold is what proply uses.  Single sections scatter by 10-18% around these means.
 
-**3. There is little support for 5.**  XFOIL's manual calls 9 the standard value,
+**3. The 5 is a workaround for convergence, not a physical estimate.**  It was
+lowered because rust-foil often did not converge at 9: on NACA 2406-class sections
+none of 81 angles did at Re 15,000 and 30,000.  As physics it has little support.
+XFOIL's manual calls 9 the standard value,
 for an average wind tunnel, and gives 4-8 for a dirty one.  Mack's formula,
 `N = -8.43 - 2.4 ln(Tu)`, gives about 8 for the UIUC tunnel's turbulence of under
-0.1% [1, 2].  The code chose 5 because 9 did not converge at low Reynolds
-numbers.  Since the polar fixes of 2027-01-01 it does, on the one section tried:
-16 or 17 of 17 angles at every Reynolds number from 30,000.
+0.1% [1, 2].
+
+The wholesale failure is gone in the current rust-foil: NACA 2406 now converges at
+21-23 of 23 angles (-3 to 8 degrees) at `N_crit` 9, at every Reynolds number below.
+Over twelve NACA sections, 4-18% thick with 0-6% camber:
+
+| Re | `N_crit` 5 | 7 | 9 |
+|---|---|---|---|
+| 10,000 | 97% | 97% | 98% |
+| 15,000 | 98% | 98% | 97% |
+| 30,000 | 98% | 98% | 95% |
+| 45,000 | 95% | 96% | 91% |
+| 60,000 | 99% | 85% | 92% |
+| 100,000 | 95% | 95% | 89% |
+
+So convergence no longer forces 5, but it still limits the choice.  At 9 the 4%
+thick sections lose up to 9 of 23 angles from 60,000 up (proply already uses 9
+above 100,000).  At 7, NACA 4412 lost 16 in a row at 60,000.  These are single
+sweeps of one outline; proply retries failed sweeps on two others, which was not
+tested here.  Converged does not mean correct: that is point 2.
 
 **4. It is not all of it.**  Power missing from the prediction, as a share of the
 computed profile power, for 71-72 forward-flight runs of six propellers:
@@ -81,7 +101,9 @@ In order; each is cheap compared with the next.  The scripts of 1-3 exist in
 
 1. **Choose `N_crit` on sections alone.**  Run 7, 8 and 9 on the 15 sections, then
    check the choice on sections of UIUC volume 3, which have not been looked at.
-   Include Re 40,000 wherever it was measured.  *Settles A, measures B.*
+   Include Re 40,000 wherever it was measured.  Count the angles lost as well, with
+   proply's own retries, on the thin sections the optimizer picks: a value that
+   loses polars can steer the search.  *Settles A, measures B.*
 2. **The 5 in and 9 in DA4002.**  Same shape, both measured.  At equal Reynolds
    number the small one turns about three times as fast.  If the error follows
    Reynolds number, the cause is the boundary layer (A, B); if it follows speed or
@@ -98,7 +120,8 @@ In order; each is cheap compared with the next.  The scripts of 1-3 exist in
 
 1. **`N_crit` 9 at every Reynolds number** (or the value from experiment 1).
    One constant, standard practice, no fitting to propellers.  This is the
-   expected first step.
+   expected first step, provided the thin sections keep usable polars.  If they do
+   not, mend the convergence rather than lower `N_crit` again: that changes the drag.
 2. **The same, plus a drag correction by Reynolds number** taken from the measured
    sections, never from propellers.  Only if experiment 1 confirms point 5.
 3. **A surface setting** (smooth or as printed) that lowers `N_crit` or trips the
