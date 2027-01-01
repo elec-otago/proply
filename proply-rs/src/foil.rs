@@ -95,9 +95,9 @@ impl Foil {
         v * self.chord / NU_AIR
     }
 
-    /// Mach number at velocity `v` (speed of sound 330 m/s, as in the Python).
+    /// Mach number at velocity `v` at sea level.
     pub fn mach(&self, v: f64) -> f64 {
-        v / 330.0
+        v / crate::air::SOUND_0
     }
 
     /// Dynamic-pressure term: 0.5 rho v^2 chord.

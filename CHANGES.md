@@ -1,4 +1,24 @@
 # CHANGES
+## 2027-01-01 — Altitude, tip Mach number and the motor's settling speed
+
+### proply-rs
+
+Proposal 5a of [PROPOSALS.md](PROPOSALS.md).  Sea-level designs are unchanged,
+apart from silly_plane, whose tips are near the speed of sound.
+
+- **`altitude` is used**: density, viscosity and speed of sound follow the
+  standard atmosphere up to 11 km.  It was accepted and ignored.
+- The speed of sound at sea level is 340.3 m/s (it was 330).
+- **The YAML reports `tip_mach`**, with a warning above 0.7: the section model
+  has no compressibility.  silly_plane runs at Mach 1.02, so its predicted
+  thrust is not to be trusted.
+- **A blade that misses its torque gets a `settling_rpm`**: where the motor, at
+  full voltage, and the blade deliver the same torque (turnigy_CA_120: 2997 rpm
+  against a design 2975).
+- `Motor::get_rpm` takes the voltage and allows for the winding resistance and
+  the no-load current.  The Python's does not, so the golden test no longer
+  compares it.
+
 ## 2027-01-01 — Polars that failed are simulated; the rest are filled in
 
 Proposal 4 of [PROPOSALS.md](PROPOSALS.md).  98.5% of 408 polars up to 16%

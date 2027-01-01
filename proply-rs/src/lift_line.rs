@@ -1018,6 +1018,7 @@ fn solve_flow<F: FoilLike>(
     infl: &Influence,
     incidence: Incidence,
 ) -> LiftLineResult {
+    let rho = fs.first().map_or(RHO, |f| f.air().rho);
     let m = stations.len();
     let r: Vec<f64> = stations.iter().map(|s| s.r).collect();
     let dr = &infl.dr;
@@ -1069,7 +1070,7 @@ fn solve_flow<F: FoilLike>(
         (0..m)
             .map(|i| {
                 let v = omega * r[i] - infl.vdiag[i] * gamma[i];
-                nb * RHO * gamma[i] * v.max(0.0) * infl.dr[i]
+                nb * rho * gamma[i] * v.max(0.0) * infl.dr[i]
             })
             .sum()
     };
@@ -1083,7 +1084,7 @@ fn solve_flow<F: FoilLike>(
         Incidence::Pitch => (40, 1.0e-5),
     };
     for _ in 0..rounds {
-        let w = (-u_0 + (u_0 * u_0 + 2.0 * thrust_est.max(0.0) / (RHO * area)).sqrt()).max(0.0);
+        let w = (-u_0 + (u_0 * u_0 + 2.0 * thrust_est.max(0.0) / (rho * area)).sqrt()).max(0.0);
         // The 0.3 m/s floor on the disk convection only guards the
         // zero-thrust edge of the design space (e.g. feathered descent)
         // against a zero-pitch singularity; it is far below every loaded
@@ -1137,8 +1138,8 @@ fn solve_flow<F: FoilLike>(
         let alpha = res.alpha[i];
         let v_max = polar_speed_limit(r[i], r[0], r[m - 1], u_0, omega);
         let cd = fs[i].get_cd(vv.min(v_max), alpha);
-        let dt = nb * (RHO * gamma[i] * v - 0.5 * RHO * vv * stations[i].c * cd * u) * dr[i];
-        let dq = nb * (RHO * gamma[i] * u + 0.5 * RHO * vv * stations[i].c * cd * v) * r[i] * dr[i];
+        let dt = nb * (rho * gamma[i] * v - 0.5 * rho * vv * stations[i].c * cd * u) * dr[i];
+        let dq = nb * (rho * gamma[i] * u + 0.5 * rho * vv * stations[i].c * cd * v) * r[i] * dr[i];
         res.d_thrust[i] = dt;
         res.d_torque[i] = dq;
         t += dt;

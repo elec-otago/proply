@@ -37,6 +37,10 @@ pub struct DesignOutcome {
     pub warning: Option<String>,
 }
 
+/// Helical tip Mach number above which a design carries a warning: the
+/// section model has no compressibility.
+const TIP_MACH_MAX: f64 = 0.7;
+
 /// Run one full propeller design from parsed parameters against `store`,
 /// returning the STEP and YAML output text.  This is exactly the pipeline
 /// the CLI runs after parsing: build the [`Prop`], converge the design onto
@@ -84,6 +88,25 @@ pub fn run_design_mesh(
         });
     }
     let (q, t) = (res.torque, res.thrust);
+    // A blade that misses its torque does not turn at the design RPM: say
+    // where the motor and the blade do agree.
+    let missed = (q - optimum_torque).abs() > 0.01 * optimum_torque;
+    let settling_rpm = match param.electric_motor() {
+        Some(motor) if missed && param.lifting_line => p.settling_rpm(&motor, param.motor_volts),
+        _ => None,
+    };
+    if let Some(rpm) = settling_rpm {
+        let note = format!("at full voltage the motor and this blade settle at {rpm:.0} rpm");
+        res.warning = Some(crate::prop::join_notes(res.warning.take(), &note));
+    }
+    let tip_mach = p.tip_mach(optimum_rpm);
+    if tip_mach > TIP_MACH_MAX {
+        let note = format!(
+            "the tip runs at Mach {tip_mach:.2}; above {TIP_MACH_MAX} the sections lose lift and gain drag in ways this model leaves out"
+        );
+        crate::dprintln!("proply: WARNING {}", note);
+        res.warning = Some(crate::prop::join_notes(res.warning.take(), &note));
+    }
 
     let step = step_out::write_prop(&mut p, param.n)?;
     let motor_info = yaml_out::MotorInfo {
@@ -95,7 +118,7 @@ pub fn run_design_mesh(
         optimum_torque_nm: optimum_torque,
         max_power_w: power,
     };
-    let yaml = yaml_out::summary(&p, optimum_rpm, t, q, &motor_info, res.warning.as_deref());
+    let yaml = yaml_out::summary(&p, optimum_rpm, t, q, &motor_info, settling_rpm, res.warning.as_deref());
     let mesh = if want_mesh {
         Some(crate::mesh_out::ply_prop(&mut p, param.n))
     } else {

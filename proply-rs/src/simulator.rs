@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::air::Air;
 use crate::cache::{PolarStore, StoredPolar};
 use crate::foil::{polar_grid_thickness, FoilLike};
 use crate::pchip::Pchip;
@@ -416,6 +417,8 @@ pub struct FoilSimulator<F: FoilLike> {
     /// 1.28 |sin alpha|) instead of simulated polars — used for testing the
     /// design chain against the Python `PlateSimulatedFoil`.
     plate_mode: bool,
+    /// The air the section moves through.
+    air: Air,
 }
 
 /// Sections this thick (fraction of chord) are not simulated: none of the
@@ -437,6 +440,7 @@ impl<F: FoilLike> FoilSimulator<F> {
             polars: RefCell::new(HashMap::new()),
             filled: RefCell::new(HashMap::new()),
             plate_mode: false,
+            air: Air::SEA_LEVEL,
         }
     }
 
@@ -444,6 +448,25 @@ impl<F: FoilLike> FoilSimulator<F> {
     /// initial chord guess, mirroring `foil_simulator.foil.chord`).
     pub fn chord(&self) -> f64 {
         self.foil.borrow().chord()
+    }
+
+    /// Use the air of another altitude (sea level by default).
+    pub fn set_air(&mut self, air: Air) {
+        self.air = air;
+    }
+
+    pub fn air(&self) -> Air {
+        self.air
+    }
+
+    /// Reynolds number at speed `v` in this simulator's air.
+    fn reynolds(&self, v: f64) -> f64 {
+        self.foil.borrow().reynolds(v) * (crate::air::NU_0 / self.air.nu)
+    }
+
+    /// Mach number at speed `v` in this simulator's air.
+    fn mach(&self, v: f64) -> f64 {
+        self.foil.borrow().mach(v) * (crate::air::SOUND_0 / self.air.sound)
     }
 
     /// Switch to the analytic flat-plate polar model.
@@ -468,10 +491,8 @@ impl<F: FoilLike> FoilSimulator<F> {
         if self.plate_mode {
             return flat_plate(alpha);
         }
-        let (ma, re, t) = {
-            let f = self.foil.borrow();
-            (f.mach(v), f.reynolds(v), f.thickness())
-        };
+        let (ma, re) = (self.mach(v), self.reynolds(v));
+        let t = self.foil.borrow().thickness();
         if ma > 0.97 || re < RE_FLAT_PLATE {
             return unsimulated_section(alpha, t, re);
         }
@@ -493,10 +514,7 @@ impl<F: FoilLike> FoilSimulator<F> {
         if self.plate_mode {
             return None;
         }
-        let (ma, re) = {
-            let f = self.foil.borrow();
-            (f.mach(v), f.reynolds(v))
-        };
+        let (ma, re) = (self.mach(v), self.reynolds(v));
         if ma > 0.97 || re < RE_FLAT_PLATE {
             return None;
         }
@@ -515,10 +533,7 @@ impl<F: FoilLike> FoilSimulator<F> {
         if self.plate_mode {
             return 0.0;
         }
-        let (ma, re) = {
-            let f = self.foil.borrow();
-            (f.mach(v), f.reynolds(v))
-        };
+        let (ma, re) = (self.mach(v), self.reynolds(v));
         if ma > 0.97 || re < RE_FLAT_PLATE {
             return 0.0;
         }
@@ -695,7 +710,7 @@ impl<F: FoilLike> FoilSimulator<F> {
         if self.plate_mode {
             return Vec::new();
         }
-        let re = self.foil.borrow().reynolds(v);
+        let re = self.reynolds(v);
         if re < RE_FLAT_PLATE {
             return Vec::new(); // analytic branch: nothing is simulated
         }

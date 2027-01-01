@@ -32,6 +32,7 @@ performance:
   propulsive_efficiency: 0.112098
   figure_of_merit: 0.574073
   tip_speed_mps: 117.696552
+  tip_mach: 0.346
   simulated_polars_percent: 99.9
 sections:
 - r_m: 0.006

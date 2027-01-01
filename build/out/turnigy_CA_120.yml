@@ -1,7 +1,7 @@
 # proply-rs design summary: turnigy_CA_120
 name: turnigy_CA_120
 generated_by: proply-rs 0.1.0
-warning: 'design torque 14.0481 Nm at 2975 rpm not achievable: the closest design absorbs 12.0653 Nm (85.9% of the target) at 109.24 N thrust'
+warning: 'design torque 14.0481 Nm at 2975 rpm not achievable: the closest design absorbs 12.0653 Nm (85.9% of the target) at 109.24 N thrust; at full voltage the motor and this blade settle at 2997 rpm'
 design:
   mode: lifting-line
   blades: 3
@@ -33,6 +33,8 @@ performance:
   propulsive_efficiency: 0.726649
   figure_of_merit: 0.312866
   tip_speed_mps: 109.030289
+  tip_mach: 0.329
+  settling_rpm: 2997.0
   simulated_polars_percent: 100.0
 sections:
 - r_m: 0.05

@@ -31,9 +31,19 @@ impl Motor {
         self.kq * (i - self.i0)
     }
 
-    /// RPM at torque `q_in`.
-    pub fn get_rpm(&self, q_in: f64) -> f64 {
-        std::f64::consts::PI * self.kv.powi(2) * q_in / 30.0
+    /// RPM at which the motor delivers torque `q` from voltage `v`: the
+    /// current it takes, and the voltage left after the winding resistance.
+    /// (The Python's version ignored the voltage, the resistance and the
+    /// no-load current.)
+    pub fn get_rpm(&self, q: f64, v: f64) -> f64 {
+        let i = q / self.kq + self.i0;
+        self.kv * (v - i * self.rm)
+    }
+
+    /// Torque the motor delivers at `rpm` from voltage `v`, the inverse of
+    /// [`Motor::get_rpm`].  Negative above the no-load speed.
+    pub fn torque_at(&self, rpm: f64, v: f64) -> f64 {
+        self.get_torque((v - rpm / self.kv) / self.rm)
     }
 
     /// Efficiency at voltage `V` and current `I`.
@@ -78,6 +88,10 @@ mod tests {
         let (q, rpm) = m.get_qmax(11.0);
         assert!((q - 0.016006).abs() < 1e-4, "Qmax = {}", q);
         assert!((rpm - 18064.6).abs() < 5.0, "RPMmax = {}", rpm);
+        // The torque-speed line passes through that point, and inverts.
+        assert!((m.get_rpm(q, 11.0) - rpm).abs() < 1e-6);
+        assert!((m.torque_at(rpm, 11.0) - q).abs() < 1e-9);
+        assert!(m.get_rpm(2.0 * q, 11.0) < rpm);
         let p = m.get_pmax(11.0);
         assert!((p - 30.28).abs() < 0.1, "Pmax = {}", p);
     }

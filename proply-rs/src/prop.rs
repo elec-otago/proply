@@ -74,8 +74,8 @@ struct IdealDisk {
 
 impl IdealDisk {
     /// Solve `T (u_0 + v_i) = P` with `v_i = -u_0/2 + sqrt(u_0^2/4 + T/(2 rho A))`.
-    fn new(power: f64, u_0: f64, radius: f64) -> Self {
-        let two_rho_a = 2.0 * lift_line::RHO * std::f64::consts::PI * radius * radius;
+    fn new(power: f64, u_0: f64, radius: f64, rho: f64) -> Self {
+        let two_rho_a = 2.0 * rho * std::f64::consts::PI * radius * radius;
         // In terms of v_i the power is 2 rho A v_i (u_0 + v_i)^2, which rises
         // monotonically: bisect from the hover value, an upper bound.
         let (mut lo, mut hi) = (0.0, (power.max(1.0e-12) / two_rho_a).cbrt());
@@ -363,7 +363,7 @@ struct BeamRows {
 }
 
 /// Append `note` to an optional earlier one.
-fn join_notes(first: Option<String>, note: &str) -> String {
+pub(crate) fn join_notes(first: Option<String>, note: &str) -> String {
     match first {
         Some(f) => format!("{f}; {note}"),
         None => note.to_string(),
@@ -427,6 +427,7 @@ impl Prop {
             self.param.forward_airspeed,
             self.store.clone(),
         );
+        be.fs.set_air(self.param.air());
         if self.plate_mode {
             be.set_plate_mode(true);
         }
@@ -462,6 +463,7 @@ impl Prop {
             self.param.forward_airspeed,
             self.store.clone(),
         );
+        be.fs.set_air(self.param.air());
         if self.plate_mode {
             be.set_plate_mode(true);
         }
@@ -920,7 +922,7 @@ impl Prop {
         let area = std::f64::consts::PI
             * (self.param.radius.powi(2) - self.param.hub_radius.powi(2)).max(1.0e-6);
         // Ideal-disk thrust for the shaft power P: T = (2 ρ A P²)^{1/3}.
-        let hover = (2.0 * crate::optimize::RHO * area * p * p).cbrt();
+        let hover = (2.0 * self.param.air().rho * area * p * p).cbrt();
         let seed = if u > 0.5 {
             // Forward flight: T ≤ P/u_0 (with η ≤ 1); blend the cruise
             // bound with the hover estimate so slow flight stays sane.
@@ -1076,6 +1078,54 @@ impl Prop {
         (converged, total)
     }
 
+    /// Helical tip Mach number at `rpm`.
+    pub fn tip_mach(&self, rpm: f64) -> f64 {
+        let tip = optimize::rpm2omega(rpm) * self.param.radius;
+        tip.hypot(self.param.forward_airspeed) / self.param.air().sound
+    }
+
+    /// The RPM at which the finished lifting-line blade and the motor, at full
+    /// voltage `volts`, deliver the same torque: where it really settles when
+    /// the blade misses its design torque.  `None` when the blade has no
+    /// solution on the way there.
+    pub fn settling_rpm(&self, motor: &crate::motor::Motor, volts: f64) -> Option<f64> {
+        let elements = &self.blade_elements;
+        let rr: Vec<f64> = elements.iter().map(|be| be.r).collect();
+        let stations: Vec<Station> = elements
+            .iter()
+            .map(|be| Station {
+                r: be.r,
+                c: be.foil.borrow().chord(),
+                alpha: be.get_twist(),
+            })
+            .collect();
+        let fs: Vec<&FoilSimulator<FoilFamily>> = elements.iter().map(|be| &be.fs).collect();
+        let infl = lift_line::influence(&rr, self.n_blades);
+        // The motor's spare torque falls steadily with RPM, to below zero at
+        // the no-load speed.
+        let spare = |rpm: f64| -> Option<f64> {
+            let omega = optimize::rpm2omega(rpm);
+            let seed: Vec<f64> = stations.iter().map(|s| 0.25 * omega * s.r * s.c).collect();
+            let blade = lift_line::analyse_with_influence(
+                &stations, self.n_blades, omega, self.param.forward_airspeed, &fs, &seed, &infl,
+            );
+            blade.converged.then(|| motor.torque_at(rpm, volts) - blade.torque)
+        };
+        let (mut lo, mut hi) = (0.3 * motor.get_rpm(0.0, volts), motor.get_rpm(0.0, volts));
+        if spare(lo)? < 0.0 {
+            return None;
+        }
+        while hi - lo > 1.0e-4 * hi {
+            let mid = 0.5 * (lo + hi);
+            if spare(mid)? > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(0.5 * (lo + hi))
+    }
+
     /// The maximum CL/CD at speed `v` and the angle of attack (rad) that
     /// gives it, found by scanning the polar and refining around the winner.
     /// Uses the cached polar, so repeated calls are cheap after the first.
@@ -1158,7 +1208,8 @@ impl Prop {
         let mut seen = HashSet::new();
         let mut tasks: Vec<(FoilFamily, f64)> = Vec::new();
         for (foil, v) in work {
-            let fs = FoilSimulator::new(Rc::new(RefCell::new(foil.clone())), self.store.clone());
+            let mut fs = FoilSimulator::new(Rc::new(RefCell::new(foil.clone())), self.store.clone());
+            fs.set_air(self.param.air());
             for re in fs.warm_plan(*v) {
                 if seen.insert((foil.hash(), re.to_bits())) {
                     tasks.push((foil.clone(), re));
@@ -1270,6 +1321,7 @@ impl Prop {
                 Rc::new(RefCell::new(station_foil(param, law, r, c, camber_dist[i])));
             let mut be =
                 BladeElement::new(r, radial_res, foil, phi0 + 0.12, rpm, u_0, store.clone());
+            be.fs.set_air(param.air());
             if plate_mode {
                 be.set_plate_mode(true);
             }
@@ -1292,7 +1344,7 @@ impl Prop {
         // The last match's offset and d(relative torque)/d(da).
         let da_hint = RefCell::new((0.0_f64, 8.0_f64));
         let da_max = largest_offset(alpha_base, alpha_limit);
-        let ideal = IdealDisk::new(q_target * omega, u_0, param.radius);
+        let ideal = IdealDisk::new(q_target * omega, u_0, param.radius, param.air().rho);
 
         // eval(controls, da): chord = smooth shape-preserving cubic (PCHIP)
         // spline through the N control values at `ref_r` (kink-free, clipped to
@@ -1707,6 +1759,7 @@ impl Prop {
             for (f, vv) in row {
                 let mut fs =
                     FoilSimulator::new(Rc::new(RefCell::new(f.clone())), self.store.clone());
+                fs.set_air(self.param.air());
                 if self.plate_mode {
                     fs.set_plate_mode(true);
                 }
@@ -1967,6 +2020,7 @@ impl Prop {
                 u_0,
                 self.store.clone(),
             );
+            be.fs.set_air(self.param.air());
             if self.plate_mode {
                 be.set_plate_mode(true);
             }
@@ -2778,22 +2832,22 @@ mod tests {
         let (power, radius) = (4376.0, 0.35);
         let two_rho_a = 2.0 * lift_line::RHO * std::f64::consts::PI * radius * radius;
         for u_0 in [0.0, 5.0, 25.0, 60.0] {
-            let disk = IdealDisk::new(power, u_0, radius);
+            let disk = IdealDisk::new(power, u_0, radius, lift_line::RHO);
             let v = -0.5 * u_0 + (0.25 * u_0 * u_0 + disk.thrust / two_rho_a).sqrt();
             assert!((disk.thrust * (u_0 + v) / power - 1.0).abs() < 1.0e-9);
             // The exponent is the slope of ln(thrust) against ln(power).
-            let up = IdealDisk::new(power * 1.001, u_0, radius);
+            let up = IdealDisk::new(power * 1.001, u_0, radius, lift_line::RHO);
             let slope = (up.thrust / disk.thrust).ln() / 1.001_f64.ln();
             assert!((slope - disk.exponent).abs() < 1.0e-3, "{slope} vs {}", disk.exponent);
         }
-        assert!((IdealDisk::new(power, 0.0, radius).exponent - 2.0 / 3.0).abs() < 1.0e-9);
+        assert!((IdealDisk::new(power, 0.0, radius, lift_line::RHO).exponent - 2.0 / 3.0).abs() < 1.0e-9);
     }
 
     #[test]
     fn design_score_ranks_blades_by_thrust_at_the_torque() {
         // turnigy_CA_120's operating point.
         let q_target = 14.048;
-        let ideal = IdealDisk::new(q_target * 311.5, 25.0, 0.35);
+        let ideal = IdealDisk::new(q_target * 311.5, 25.0, 0.35, lift_line::RHO);
         let score = |t: f64, q: f64| design_score(t, q, q_target, &ideal);
         // At the target torque more thrust wins, whatever is left of the
         // torque error within the tolerance.
@@ -2810,7 +2864,7 @@ mod tests {
         // ideal rotor's thrust follows its power.
         let mut last = score(ideal.thrust, q_target);
         for miss in [0.01, 0.05, 0.2, 0.5, 2.0] {
-            let over = IdealDisk::new(q_target * (1.0 + miss) * 311.5, 25.0, 0.35).thrust;
+            let over = IdealDisk::new(q_target * (1.0 + miss) * 311.5, 25.0, 0.35, lift_line::RHO).thrust;
             let s = score(over, q_target * (1.0 + miss));
             assert!(s > last, "{miss}: {s} vs {last}");
             last = s;
@@ -2821,7 +2875,7 @@ mod tests {
     fn unusable_blades_score_finite_and_ordered() {
         let rr: Vec<f64> = (0..10).map(|i| 0.01 + 0.01 * i as f64).collect();
         let (u_0, omega, q_target) = (5.0, 1000.0, 0.05);
-        let ideal = IdealDisk::new(q_target * omega, u_0, 0.1);
+        let ideal = IdealDisk::new(q_target * omega, u_0, 0.1, lift_line::RHO);
         let good = lift_line::LiftLineResult {
             gamma: vec![0.1; 10],
             u_i: vec![3.0; 10],
@@ -3275,6 +3329,35 @@ mod tests {
             q_target
         );
         assert!(q < 0.5, "torque {} not bounded", q);
+    }
+
+    #[test]
+    fn thin_air_scales_the_loads_and_raises_the_settling_rpm() {
+        let mut prop = test_prop();
+        prop.radial_steps = 12;
+        prop.set_plate_mode(true);
+        let (_, _, err) = prop.lift_line_design(12000.0, 0.01, None);
+        assert!(err < 0.01, "err {err}");
+        // A motor at its peak-efficiency point for this torque and speed.
+        let motor = crate::motor::Motor::new(1400.0, 0.5, 0.2);
+        let volts = 11.0;
+        let at_sea = prop.settling_rpm(&motor, volts).unwrap();
+
+        // There the blade's torque is the motor's.
+        let q_sea = motor.torque_at(at_sea, volts);
+        let air = crate::air::Air::at_altitude(4000.0);
+        prop.param.altitude = 4000.0;
+        for be in &mut prop.blade_elements {
+            be.fs.set_air(air);
+        }
+        let high = prop.settling_rpm(&motor, volts).unwrap();
+        assert!(high > at_sea * 1.001, "{high} rpm at 4000 m, {at_sea} at sea level");
+        // The flat plate does not depend on the Reynolds number, so the torque
+        // goes as rho n^2; the forward speed bends that a little.
+        let q_high = motor.torque_at(high, volts);
+        let expect = air.rho / crate::air::RHO_0 * (high / at_sea).powi(2);
+        assert!((q_high / q_sea / expect - 1.0).abs() < 0.1, "{} vs {expect}", q_high / q_sea);
+        assert!(prop.tip_mach(at_sea) > 0.0 && prop.tip_mach(high) > prop.tip_mach(at_sea));
     }
 
     #[test]
