@@ -62,16 +62,12 @@ fn cd_floor(reynolds: f64) -> f64 {
 /// this only catches bad stored data.
 const CD_FLOOR: f64 = 0.0016;
 
-/// Transition-turbulence level for the e^n model.  Above [`N_CRIT_HI_RE`]
-/// the standard XFOIL free-flight value (Ncrit 9) is used; at and below it
-/// the environment is noisier (low-Re propellers/rotors run in their own
-/// turbulent wake), and Ncrit 9 makes the boundary-layer solve fail
-/// wholesale — measured on thin cambered sections (NACA 2406-class):
-/// 0 of 81 sweep points converge at Re 15k/30k with Ncrit 9, while
-/// Ncrit 5 converges 76-80 of 81 at Re 10k-30k with physical drag.
-const N_CRIT_HI_RE: f64 = 100_000.0;
-const N_CRIT_LOW_RE: f64 = 5.0;
-const N_CRIT_HIGH_RE: f64 = 9.0;
+/// Critical amplification of the e^n transition model at every Reynolds
+/// number: XFOIL's standard value, for an average wind tunnel.  It was 5 up to
+/// Re 100k, because 9 did not converge there; it does now, and 5 gives 22% too
+/// little drag at Re 60k-100k on sections measured in a wind tunnel, where 9
+/// is within 8% (RESEARCH.md, experiment 1).
+const N_CRIT: f64 = 9.0;
 
 /// Version of the way polars are simulated, part of every cache key.
 /// Increase it whenever a change makes cached polars (or cached failure
@@ -82,7 +78,8 @@ const N_CRIT_HIGH_RE: f64 = 9.0;
 /// 3: thick cambered sections no longer fail in rust-foil, the trailing edge
 /// closes without a kink, sweeps run outwards from zero on the outlines of
 /// [`POLAR_POINTS`], and points are dropped by [`cd_floor`].
-const POLAR_VERSION: u32 = 3;
+/// 4: [`N_CRIT`] is 9 below Re 100k too.
+const POLAR_VERSION: u32 = 4;
 
 /// The cache key of one simulated polar bucket (see [`POLAR_VERSION`]).
 fn bucket_cache_key(hash: &str, reynolds: f64) -> String {
@@ -357,19 +354,25 @@ impl BucketPolar {
         }
     }
 
-    /// The angle of maximum lift of the simulated sweep, `None` without one.
-    fn max_lift_alpha(&self) -> Option<f64> {
+    /// The angles of zero and of maximum lift of the simulated sweep, `None`
+    /// without one.
+    fn lift_range(&self) -> Option<(f64, f64)> {
         const SAMPLES: usize = 120;
         if let BucketPolar::Filled { below, above, w } = self {
-            let (lo, hi) = (below.0.max_lift_alpha()?, above.0.max_lift_alpha()?);
-            return Some((1.0 - w) * lo + w * hi);
+            return Some(lerp(below.0.lift_range()?, above.0.lift_range()?, *w));
         }
         let BucketPolar::Sweep { cl, lo, hi, .. } = self else {
             return None;
         };
-        (0..=SAMPLES)
-            .map(|k| lo + (hi - lo) * k as f64 / SAMPLES as f64)
-            .max_by(|a, b| cl.eval(*a).total_cmp(&cl.eval(*b)))
+        let at = |k: usize| lo + (hi - lo) * k as f64 / SAMPLES as f64;
+        let lift: Vec<f64> = (0..=SAMPLES).map(|k| cl.eval(at(k))).collect();
+        let top = (0..=SAMPLES).max_by(|a, b| lift[*a].total_cmp(&lift[*b]))?;
+        // Zero lift is the first crossing on the way down from the maximum.
+        let zero = match (0..top).rev().find(|&k| lift[k] <= 0.0) {
+            Some(k) => at(k) + (at(k + 1) - at(k)) * lift[k] / (lift[k] - lift[k + 1]),
+            None => *lo,
+        };
+        Some((zero, at(top)))
     }
 
     /// (cl, cd) at `alpha` (radians).
@@ -507,10 +510,10 @@ impl<F: FoilLike> FoilSimulator<F> {
         lerp(at_lo, at_hi, w)
     }
 
-    /// The attack angle (rad) of maximum lift at speed `v`, blended between
-    /// the bracketing Reynolds buckets like the polars themselves.  `None`
+    /// The attack angles (rad) of zero and of maximum lift at speed `v`,
+    /// blended between the bracketing Reynolds buckets like the polars themselves.  `None`
     /// when a bucket has no simulated polar: the flat plate never stalls.
-    pub fn max_lift_alpha(&self, v: f64) -> Option<f64> {
+    pub fn lift_range(&self, v: f64) -> Option<(f64, f64)> {
         if self.plate_mode {
             return None;
         }
@@ -519,12 +522,12 @@ impl<F: FoilLike> FoilSimulator<F> {
             return None;
         }
         let (lo, hi, w) = re_bracket(re.max(RE_MIN));
-        let at_lo = self.bucket_polar(re_grid(lo)).max_lift_alpha()?;
+        let at_lo = self.bucket_polar(re_grid(lo)).lift_range()?;
         if w <= 0.0 {
             return Some(at_lo);
         }
-        let at_hi = self.bucket_polar(re_grid(hi)).max_lift_alpha()?;
-        Some((1.0 - w) * at_lo + w * at_hi)
+        let at_hi = self.bucket_polar(re_grid(hi)).lift_range()?;
+        Some(lerp(at_lo, at_hi, w))
     }
 
     /// The share (0..1) of the section model at speed `v` that comes from the
@@ -823,14 +826,7 @@ fn sweep_section(x: &[f64], y: &[f64], reynolds: f64, sweeps: &[(f64, f64, usize
         xf.set_airfoil(x, y);
         xf.set_reynolds(reynolds);
         xf.set_max_iter(80);
-        // Low-Re buckets trip transition early (see [`N_CRIT_HI_RE`]): the
-        // e^n critical amplification is lowered there so the viscous solve
-        // converges at all.
-        xf.set_n_crit(if reynolds <= N_CRIT_HI_RE {
-            N_CRIT_LOW_RE
-        } else {
-            N_CRIT_HIGH_RE
-        });
+        xf.set_n_crit(N_CRIT);
         let mut failures = 0;
         for i in 0..n {
             let alpha_deg = start + step * i as f64;
@@ -1269,15 +1265,17 @@ mod tests {
     }
 
     #[test]
-    fn maximum_lift_is_that_of_the_simulated_sweep() {
+    fn zero_and_maximum_lift_are_those_of_the_simulated_sweep() {
         let mut sweep = sweep_with_hole(99.0..99.0);
         for (a, cl) in sweep.alpha.iter().zip(sweep.cl.iter_mut()) {
             // Lift peaks at 10 degrees; the flat plate beyond keeps rising.
             *cl = 1.2 - 40.0 * (a - 10.0 * DEG2RAD).powi(2);
         }
-        let stall = BucketPolar::from_sweep(&sweep).max_lift_alpha().unwrap();
+        let (zero, stall) = BucketPolar::from_sweep(&sweep).lift_range().unwrap();
+        // 1.2 = 40 (a - 10 deg)^2 at 9.92 deg below the peak.
+        assert!((zero / DEG2RAD - 0.08).abs() < 0.2, "{}", zero / DEG2RAD);
         assert!((stall / DEG2RAD - 10.0).abs() < 0.5, "{}", stall / DEG2RAD);
-        assert!(BucketPolar::FlatPlate { cd0: 0.02 }.max_lift_alpha().is_none());
+        assert!(BucketPolar::FlatPlate { cd0: 0.02 }.lift_range().is_none());
     }
 
     #[test]

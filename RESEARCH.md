@@ -36,8 +36,8 @@ lift coefficients of 0.2-0.8:
 | 202,000 | 0.98 | **0.97** |
 | 302,000 | 1.02 | **0.97** |
 
-Bold is what proply uses.  Single sections scatter by 10-18% around these means.
-Experiment 1 below adds 7, 8 and sections held out: proply's present choice is 22%
+Bold is what proply used until 2027-01-01; it now uses 9 throughout.  Single sections scatter by 10-18% around these means.
+Experiment 1 below adds 7, 8 and sections held out: the old choice is 22%
 low on those at both 61,000 and 101,000, and 9 is within 8% throughout.
 
 **3. The 5 is a workaround for convergence, not a physical estimate.**  It was
@@ -179,7 +179,7 @@ Next are experiments 3 and 4.
 
 ## Candidate models
 
-1. **`N_crit` 9 at every Reynolds number.  Recommended.**  One constant, standard
+1. **`N_crit` 9 at every Reynolds number.  Adopted on 2027-01-01.**  One constant, standard
    practice, no fitting to propellers, and no jump at 100,000.  Experiment 1 supports
    it on drag and on convergence.  It does not remove the trend with speed.
 2. **The same, plus a drag correction by Reynolds number** taken from the measured
@@ -199,6 +199,12 @@ Any of these changes every stored polar (`POLAR_VERSION`) and every design.
 - Propeller power at the measured thrust is within 5% on average in forward
   flight, with no trend with speed above 5 points of total power, and with nothing
   fitted to propellers.
+
+Status on 2027-01-01, with `N_crit` 9: the section criterion holds on the held-out
+sections, but those were also used to choose the value.  For propellers, the Rust
+model is within 4.2% on the 18 forward-flight cases at about 5,000 rpm (`wake_check.rs`),
+but over all speeds and both sizes the mean error is 6.4% and the trend is 16 points.
+So neither is settled.
 
 Until then, comparisons between designs at similar Reynolds numbers are more
 trustworthy than absolute power or efficiency.

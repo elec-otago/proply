@@ -25,9 +25,9 @@ is the operating state of the element:
   shape-preserving cubic (PCHIP); sweeps with a hole wider than 3° in the
   −4°…10° working range are rejected.  Lookups blend across Reynolds
   buckets, with an analytic fallback (flat plate plus the
-  thickness drag of a separated section) for failed sweeps and below Re ≈ 10k and
-  Ncrit 5 for the noisy low-Re buckets (Re ≤ 1e5).  `plate_mode` replaces
-  the polars with the analytic `cl = 2πα`, `cd = 1.28 |sin α|` (tests).
+  thickness drag of a separated section) for failed sweeps and below Re ≈ 10k.
+  Transition uses Ncrit 9 throughout (see [RESEARCH.md](RESEARCH.md)).
+  `plate_mode` replaces the polars with the analytic `cl = 2πα`, `cd = 1.28 |sin α|` (tests).
 
 ## 2. Geometry and the annulus
 

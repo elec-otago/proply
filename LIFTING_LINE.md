@@ -140,10 +140,11 @@ the textbook `½ρV²c(cl cosφ − cd sinφ)` form.
 - each candidate geometry is solved with a *common attack offset* `da`,
   matched with Brent's method so the blade absorbs the demanded torque
   `Q_target` at the design RPM within 0.2% (torque is monotone in `da` over
-  the attached range).  `da` starts at `DA_MIN = −0.45` rad; upwards each
-  station stops at its own section's maximum lift (`attack_limits`), or
-  0.12 rad above its best-L/D angle where that section has no simulated
-  polar.  A blade that cannot reach the torque is returned as such, in its
+  the attached range).  `da` starts at `DA_MIN = −0.45` rad.  Each
+  station stops at its own section's zero lift on the way down, so shedding
+  load never makes it brake, and at its maximum lift on the way up
+  (`attack_range`).  Where the section has no simulated polar these are zero
+  and 0.12 rad above its best-L/D angle.  A blade that cannot reach the torque is returned as such, in its
   closest usable state (`TorqueMatch`);
 - candidates are ranked by `design_score = 1.5 err − T/T_ideal`, with `err`
   the relative torque error beyond the 0.2% tolerance and `T_ideal` the
@@ -218,8 +219,11 @@ for the change are that the ring stack needed a fitted constant, and that its
 induced velocity grew from 1.23 to 1.36 times momentum theory between 6 and 40
 stations.
 
-Why the drag has to be raised is an open question: see
-[RESEARCH.md](RESEARCH.md).
+That comparison chose the wake model and used polars at `N_crit` 5 below Re
+100,000.  With `N_crit` 9 throughout, this model needs no drag factor: 1.5% at rest
+(5 cases, now with the two-blade DA4022) and 4.2% in forward flight (18 cases, on
+average 3.3% too little power), against 7.4% and 9.0% before.  What remains is the
+subject of [RESEARCH.md](RESEARCH.md).
 
 ## 8. Assumptions and limitations
 

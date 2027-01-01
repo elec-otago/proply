@@ -1,4 +1,31 @@
 # CHANGES
+## 2027-01-01 — `N_crit` 9 at every Reynolds number
+
+### proply-rs
+
+- **Polars up to Re 100,000 use `N_crit` 9, like those above.**  It was 5, because 9
+  did not converge.  It does now, and 5 gave 22% too little drag at Re 60,000-100,000
+  on wind-tunnel sections not used to choose the value; 9 is within 8%
+  ([RESEARCH.md](RESEARCH.md)).
+- **Closer to measured propellers, without a fitted drag factor**: power at the
+  measured thrust is off by 1.5% at rest and 4.2% in forward flight, against 7.4%
+  and 9.0% before (UIUC, 9 in, 23 cases at up to about 6,500 rpm).
+- **Predicted thrust falls at the same torque**: LD1510 by 9%, the other small and
+  slow props by 0-5%.  The earlier figures were too good.  rotax_912_uls, silly_plane
+  and turnigy_CA_120 work above Re 100,000 and do not change.
+- **Shedding load no longer makes stations brake.**  The search lowers all attack
+  angles together; each station now stops at its section's zero lift, as it already
+  did at maximum lift.  Before, the stations of the smallest angles pushed backwards
+  and the blade was rejected.  With the new polars that left ntm_propdrive_42_48_650kv
+  at 150% of its torque; it now meets it, with 1.6% more thrust than before.
+- Old cache entries are ignored (`POLAR_VERSION` 4), so the first run of each prop
+  takes much longer.
+
+### Research
+
+- `RESEARCH.md` experiments 1 and 2: choosing `N_crit` on sections, and the 5 in and
+  9 in DA4002.  Missing power still grows with speed or blade size.
+
 ## 2027-01-01 — Independent annuli with Prandtl's tip loss
 
 ### proply-rs

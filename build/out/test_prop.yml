@@ -13,7 +13,7 @@ design:
   loft_points: 40
   foil_family: naca4
   thickness_law: mechanical
-  tip_deflection_mm: 1.878321
+  tip_deflection_mm: 1.864282
   chord_spline_n: 3
   auto: false
 motor:
@@ -26,268 +26,268 @@ motor:
   max_power_w: 30.282766
 performance:
   rpm: 18064.285804
-  thrust_n: 2.117411
-  torque_nm: 0.016009
-  shaft_power_w: 30.283118
-  propulsive_efficiency: 0.209762
-  figure_of_merit: 0.539312
+  thrust_n: 2.041831
+  torque_nm: 0.016008
+  shaft_power_w: 30.282681
+  propulsive_efficiency: 0.202277
+  figure_of_merit: 0.510703
   tip_speed_mps: 128.634756
   tip_mach: 0.378
   simulated_polars_percent: 99.9
 sections:
 - r_m: 0.006
   r_over_R: 0.088235
-  chord_m: 0.008173
-  twist_deg: 13.651714
+  chord_m: 0.00819
+  twist_deg: 13.722092
   camber: 0.0
-  thickness_m: 0.00202
-  thickness_fraction: 0.247205
+  thickness_m: 0.001839
+  thickness_fraction: 0.224472
   dr_m: 0.002067
 - r_m: 0.008
   r_over_R: 0.117647
-  chord_m: 0.008682
-  twist_deg: 12.338712
+  chord_m: 0.008701
+  twist_deg: 12.105232
   camber: 0.0
-  thickness_m: 0.001963
-  thickness_fraction: 0.226095
+  thickness_m: 0.001814
+  thickness_fraction: 0.208543
   dr_m: 0.002067
 - r_m: 0.01
   r_over_R: 0.147059
-  chord_m: 0.009483
-  twist_deg: 11.591469
+  chord_m: 0.009518
+  twist_deg: 11.024374
   camber: 0.0
-  thickness_m: 0.001823
-  thickness_fraction: 0.192281
+  thickness_m: 0.001716
+  thickness_fraction: 0.180308
   dr_m: 0.002067
 - r_m: 0.012
   r_over_R: 0.176471
-  chord_m: 0.010463
-  twist_deg: 11.584316
+  chord_m: 0.010524
+  twist_deg: 10.73798
   camber: 0.0
-  thickness_m: 0.001589
-  thickness_fraction: 0.151898
+  thickness_m: 0.001553
+  thickness_fraction: 0.147572
   dr_m: 0.002067
 - r_m: 0.014
   r_over_R: 0.205882
-  chord_m: 0.01153
-  twist_deg: 11.982679
+  chord_m: 0.01162
+  twist_deg: 11.202454
   camber: 0.0
-  thickness_m: 0.001243
-  thickness_fraction: 0.107789
+  thickness_m: 0.001331
+  thickness_fraction: 0.11452
   dr_m: 0.002067
 - r_m: 0.016
   r_over_R: 0.235294
-  chord_m: 0.012604
-  twist_deg: 12.449481
+  chord_m: 0.012724
+  twist_deg: 12.066966
   camber: 0.0
-  thickness_m: 0.000828
-  thickness_fraction: 0.065728
+  thickness_m: 0.001077
+  thickness_fraction: 0.08464
   dr_m: 0.002067
 - r_m: 0.018
   r_over_R: 0.264706
-  chord_m: 0.01362
-  twist_deg: 12.848281
+  chord_m: 0.013769
+  twist_deg: 12.850755
   camber: 0.0
-  thickness_m: 0.000817
-  thickness_fraction: 0.06
+  thickness_m: 0.000852
+  thickness_fraction: 0.061911
   dr_m: 0.002067
 - r_m: 0.02
   r_over_R: 0.294118
-  chord_m: 0.014529
-  twist_deg: 13.057548
+  chord_m: 0.014702
+  twist_deg: 13.226352
   camber: 0.0
-  thickness_m: 0.000872
+  thickness_m: 0.000882
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.022
   r_over_R: 0.323529
-  chord_m: 0.015292
-  twist_deg: 13.014297
+  chord_m: 0.015482
+  twist_deg: 13.182238
   camber: 0.0
-  thickness_m: 0.000918
+  thickness_m: 0.000929
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.024
   r_over_R: 0.352941
-  chord_m: 0.015883
-  twist_deg: 12.767874
+  chord_m: 0.016083
+  twist_deg: 12.823409
   camber: 0.0
-  thickness_m: 0.000953
+  thickness_m: 0.000965
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.026
   r_over_R: 0.382353
-  chord_m: 0.016284
-  twist_deg: 12.469537
-  camber: 0.0
-  thickness_m: 0.000977
-  thickness_fraction: 0.06
-  dr_m: 0.002067
-- r_m: 0.028
-  r_over_R: 0.411765
-  chord_m: 0.016489
-  twist_deg: 12.215244
+  chord_m: 0.016487
+  twist_deg: 12.370594
   camber: 0.0
   thickness_m: 0.000989
   thickness_fraction: 0.06
   dr_m: 0.002067
+- r_m: 0.028
+  r_over_R: 0.411765
+  chord_m: 0.016688
+  twist_deg: 12.01322
+  camber: 0.0
+  thickness_m: 0.001001
+  thickness_fraction: 0.06
+  dr_m: 0.002067
 - r_m: 0.03
   r_over_R: 0.441176
-  chord_m: 0.016499
-  twist_deg: 12.019154
+  chord_m: 0.016686
+  twist_deg: 11.836118
   camber: 0.0
-  thickness_m: 0.00099
+  thickness_m: 0.001001
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.032
   r_over_R: 0.470588
-  chord_m: 0.01632
-  twist_deg: 11.852819
+  chord_m: 0.016491
+  twist_deg: 11.759864
   camber: 0.0
-  thickness_m: 0.000979
+  thickness_m: 0.000989
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.034
   r_over_R: 0.5
-  chord_m: 0.015968
-  twist_deg: 11.679972
+  chord_m: 0.016117
+  twist_deg: 11.695251
   camber: 0.0
-  thickness_m: 0.000958
+  thickness_m: 0.000967
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.036
   r_over_R: 0.529412
-  chord_m: 0.015461
-  twist_deg: 11.475223
+  chord_m: 0.015585
+  twist_deg: 11.582616
   camber: 0.0
-  thickness_m: 0.000928
+  thickness_m: 0.000935
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.038
   r_over_R: 0.558824
-  chord_m: 0.014821
-  twist_deg: 11.229024
+  chord_m: 0.014919
+  twist_deg: 11.39283
   camber: 0.0
-  thickness_m: 0.000889
+  thickness_m: 0.000895
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.04
   r_over_R: 0.588235
-  chord_m: 0.014075
-  twist_deg: 10.944829
+  chord_m: 0.014146
+  twist_deg: 11.123368
   camber: 0.0
-  thickness_m: 0.000844
+  thickness_m: 0.000849
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.042
   r_over_R: 0.617647
-  chord_m: 0.013249
-  twist_deg: 10.633128
+  chord_m: 0.013294
+  twist_deg: 10.794219
   camber: 0.0
-  thickness_m: 0.000795
+  thickness_m: 0.000798
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.044
   r_over_R: 0.647059
-  chord_m: 0.012371
-  twist_deg: 10.30564
+  chord_m: 0.012393
+  twist_deg: 10.437271
   camber: 0.0
-  thickness_m: 0.000742
+  thickness_m: 0.000744
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.046
   r_over_R: 0.676471
-  chord_m: 0.011469
-  twist_deg: 9.971629
+  chord_m: 0.011471
+  twist_deg: 10.0863
   camber: 0.0
   thickness_m: 0.000688
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.048
   r_over_R: 0.705882
-  chord_m: 0.010569
-  twist_deg: 9.636749
+  chord_m: 0.010556
+  twist_deg: 9.768091
   camber: 0.0
-  thickness_m: 0.000634
+  thickness_m: 0.000633
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.05
   r_over_R: 0.735294
-  chord_m: 0.009693
-  twist_deg: 9.303661
+  chord_m: 0.009671
+  twist_deg: 9.496131
   camber: 0.0
-  thickness_m: 0.000582
+  thickness_m: 0.00058
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.052
   r_over_R: 0.764706
-  chord_m: 0.008861
-  twist_deg: 8.973448
+  chord_m: 0.008836
+  twist_deg: 9.268055
   camber: 0.0
-  thickness_m: 0.000532
+  thickness_m: 0.00053
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.054
   r_over_R: 0.794118
-  chord_m: 0.008089
-  twist_deg: 8.647752
+  chord_m: 0.008067
+  twist_deg: 9.066237
   camber: 0.0
-  thickness_m: 0.000485
+  thickness_m: 0.000484
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.056
   r_over_R: 0.823529
-  chord_m: 0.007386
-  twist_deg: 8.33169
+  chord_m: 0.007371
+  twist_deg: 8.867926
   camber: 0.0
-  thickness_m: 0.000443
+  thickness_m: 0.000442
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.058
   r_over_R: 0.852941
-  chord_m: 0.006753
-  twist_deg: 8.036931
+  chord_m: 0.006749
+  twist_deg: 8.660937
   camber: 0.0
   thickness_m: 0.000405
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.06
   r_over_R: 0.882353
-  chord_m: 0.006185
-  twist_deg: 7.791377
+  chord_m: 0.006195
+  twist_deg: 8.449811
   camber: 0.0
-  thickness_m: 0.000371
+  thickness_m: 0.000372
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.062
   r_over_R: 0.911765
-  chord_m: 0.005667
-  twist_deg: 7.655433
+  chord_m: 0.00569
+  twist_deg: 8.267241
   camber: 0.0
-  thickness_m: 0.00034
+  thickness_m: 0.000341
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.064
   r_over_R: 0.941176
-  chord_m: 0.005175
-  twist_deg: 7.731049
+  chord_m: 0.005206
+  twist_deg: 8.189693
   camber: 0.0
-  thickness_m: 0.00031
+  thickness_m: 0.000312
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.066
   r_over_R: 0.970588
-  chord_m: 0.004672
-  twist_deg: 8.102879
+  chord_m: 0.004703
+  twist_deg: 8.278822
   camber: 0.0
-  thickness_m: 0.00028
+  thickness_m: 0.000282
   thickness_fraction: 0.06
   dr_m: 0.002067
 - r_m: 0.068
   r_over_R: 1.0
-  chord_m: 0.00411
-  twist_deg: 8.733921
+  chord_m: 0.004128
+  twist_deg: 8.513737
   camber: 0.0
-  thickness_m: 0.000288
+  thickness_m: 0.000289
   thickness_fraction: 0.07
   dr_m: 0.002067

@@ -37,11 +37,9 @@ pub const CAMBER_CANDIDATES: [f64; 3] = [0.0, 0.02, 0.04];
 /// Minimum chord (m) anywhere on the blade.
 const CH_FLOOR: f64 = 0.002;
 /// Lower bound on the common attack-angle offset `da` over the best-L/D
-/// angles (rad).  It may trim *through* zero lift: torque is monotone in `da`
-/// across the whole range, so the torque match can meet a low target at any
-/// chord — without it, a full-chord blade whose torque already exceeds the
-/// target could never converge, as `da > 0` only adds torque.  The upper
-/// bound is each section's own maximum lift (see [`attack_limits`]).
+/// angles (rad), low enough to bring every station to zero lift: torque is
+/// monotone in `da`, so the torque match can meet a low target at any chord.
+/// Each station stops at its section's own zero and maximum lift (see [`attack_range`]).
 const DA_MIN: f64 = -0.45;
 /// How far above its best-L/D angle (rad) a section without a simulated
 /// polar may be loaded: the flat plate has no maximum lift to stop at.
@@ -119,33 +117,42 @@ fn ranks_before(a: (bool, f64), b: (bool, f64)) -> bool {
 }
 
 /// The attack angles (rad) at offset `da` over the best-L/D angles `base`,
-/// each held at its section's `limit`, faded out at the root by `unload`.
-fn attack_angles(base: &[f64], limit: &[f64], da: f64, unload: &[f64]) -> Vec<f64> {
+/// each held within its section's `range`, faded out at the root by `unload`.
+fn attack_angles(base: &[f64], range: &[(f64, f64)], da: f64, unload: &[f64]) -> Vec<f64> {
     (0..base.len())
-        .map(|i| (base[i] + da).clamp(-lift_line::ALPHA_MAX, limit[i]) * unload[i])
+        .map(|i| (base[i] + da).clamp(range[i].0, range[i].1) * unload[i])
         .collect()
 }
 
-/// The largest attack angle (rad) each station may be set to: its section's
-/// maximum lift, smoothed like the best-L/D angles, or a fixed margin over
-/// the best-L/D angle where the section has no simulated polar.  Never below
-/// the best-L/D angle itself.
-fn attack_limits(rr: &[f64], base: &[f64], max_lift: &[Option<f64>]) -> Vec<f64> {
-    let raw: Vec<f64> = base
+/// The attack angles (rad) each station may be set to: from its section's zero
+/// lift to its maximum lift, both smoothed like the best-L/D angles.  Without
+/// the lower end, shedding load pushes the stations of the smallest angles past
+/// zero lift: they brake, and the blade is rejected before it meets a low
+/// torque.  A section without a simulated polar gets the flat plate's zero lift
+/// and a fixed margin over the best-L/D angle.  The best-L/D angle itself is
+/// always inside.
+fn attack_range(rr: &[f64], base: &[f64], lift: &[Option<(f64, f64)>]) -> Vec<(f64, f64)> {
+    let raw: Vec<(f64, f64)> = base
         .iter()
-        .zip(max_lift)
-        .map(|(b, stall)| stall.unwrap_or(b + DA_MAX_UNSIMULATED))
+        .zip(lift)
+        .map(|(b, range)| range.unwrap_or((0.0, b + DA_MAX_UNSIMULATED)))
         .collect();
-    smooth_alpha_curve(rr, &raw)
+    let smooth = |end: fn(&(f64, f64)) -> f64| {
+        smooth_alpha_curve(rr, &raw.iter().map(end).collect::<Vec<_>>())
+    };
+    smooth(|r| r.0)
         .iter()
+        .zip(smooth(|r| r.1))
         .zip(base)
-        .map(|(l, b)| l.max(*b).min(lift_line::ALPHA_MAX))
+        .map(|((lo, hi), b)| {
+            (lo.min(*b).max(-lift_line::ALPHA_MAX), hi.max(*b).min(lift_line::ALPHA_MAX))
+        })
         .collect()
 }
 
-/// The offset from which every station sits at its limit.
-fn largest_offset(base: &[f64], limit: &[f64]) -> f64 {
-    base.iter().zip(limit).map(|(b, l)| l - b).fold(0.0, f64::max)
+/// The offset from which every station sits at its largest angle.
+fn largest_offset(base: &[f64], range: &[(f64, f64)]) -> f64 {
+    base.iter().zip(range).map(|(b, r)| r.1 - b).fold(0.0, f64::max)
 }
 
 /// Inboard fraction of the blade span (hub → tip) over which the
@@ -1300,7 +1307,7 @@ impl Prop {
         label: &str,
         camber_dist: &[f64],
         alpha_base: &[f64],
-        alpha_limit: &[f64],
+        alpha_range: &[(f64, f64)],
         // Warm start for the first Nelder-Mead run: the previous torque
         // match's winning controls (`None` = start from the full chord).
         // The incumbent's pass re-optimizes from its previous optimum, so
@@ -1340,7 +1347,7 @@ impl Prop {
         let state = RefCell::new(elements);
         // The last match's offset and d(relative torque)/d(da).
         let da_hint = RefCell::new((0.0_f64, 8.0_f64));
-        let da_max = largest_offset(alpha_base, alpha_limit);
+        let da_max = largest_offset(alpha_base, alpha_range);
         let ideal = IdealDisk::new(q_target * omega, u_0, param.radius, param.air().rho);
 
         // eval(controls, da): chord = smooth shape-preserving cubic (PCHIP)
@@ -1352,7 +1359,7 @@ impl Prop {
                     elems: &mut Vec<BladeElement<FoilFamily>>|
          -> lift_line::LiftLineResult {
             let unload = root_unload_ramp(rr, param.hub_radius);
-            let alphas = attack_angles(alpha_base, alpha_limit, da, &unload);
+            let alphas = attack_angles(alpha_base, alpha_range, da, &unload);
             let spl = Pchip::new(ref_r, controls);
             for i in 0..m {
                 let cap_i = max_chord(param, n_blades, rr[i], alphas[i]).max(CH_FLOOR);
@@ -1618,7 +1625,7 @@ impl Prop {
             label: label.to_string(),
             da: b.da,
             alpha_base: alpha_base.to_vec(),
-            alpha_limit: alpha_limit.to_vec(),
+            alpha_range: alpha_range.to_vec(),
             phis: b.phis,
             chords,
             camber_dist: camber_dist.to_vec(),
@@ -1728,7 +1735,7 @@ impl Prop {
             Vec::with_capacity(cambers.len() + 2);
         let mut raw_alphas: Vec<Vec<f64>> = Vec::with_capacity(cambers.len());
         let mut lds: Vec<Vec<f64>> = Vec::with_capacity(cambers.len());
-        let mut stalls: Vec<Vec<Option<f64>>> = Vec::with_capacity(cambers.len());
+        let mut lift_rows: Vec<Vec<Option<(f64, f64)>>> = Vec::with_capacity(cambers.len());
         let seed_pb = ProgressBar::new((rows.len() * m) as u64);
         seed_pb.set_style(
             ProgressStyle::with_template(
@@ -1740,7 +1747,7 @@ impl Prop {
             seed_pb.set_message(format!("m={:.2}", m_c));
             let mut alpha_raw: Vec<f64> = Vec::with_capacity(m);
             let mut ld_row: Vec<f64> = Vec::with_capacity(m);
-            let mut stall_row: Vec<Option<f64>> = Vec::with_capacity(m);
+            let mut lift_row: Vec<Option<(f64, f64)>> = Vec::with_capacity(m);
             for (f, vv) in row {
                 let mut fs =
                     FoilSimulator::new(Rc::new(RefCell::new(f.clone())), self.store.clone());
@@ -1751,7 +1758,7 @@ impl Prop {
                 let (a, l) = Self::best_ld::<FoilFamily>(&fs, *vv);
                 alpha_raw.push(a);
                 ld_row.push(l);
-                stall_row.push(fs.max_lift_alpha(*vv));
+                lift_row.push(fs.lift_range(*vv));
                 seed_pb.inc(1);
             }
             // The raw best-L/D angles are jagged station-to-station: quantised to
@@ -1768,16 +1775,16 @@ impl Prop {
             // design out of the negative-lift flow branch entirely.
             let alpha_base: Vec<f64> =
                 smooth_alpha_curve(&rr, &alpha_raw).iter().map(|&a| a.max(0.0)).collect();
-            let alpha_limit = attack_limits(&rr, &alpha_base, &stall_row);
+            let alpha_range = attack_range(&rr, &alpha_base, &lift_row);
             seeds.push(PassSeed {
                 label: format!("m={:.2}", m_c),
                 camber: vec![m_c; m],
                 alpha_base,
-                alpha_limit,
+                alpha_range,
                 start: None,
             });
             raw_alphas.push(alpha_raw);
-            stalls.push(stall_row);
+            lift_rows.push(lift_row);
             lds.push(ld_row);
         }
         seed_pb.finish();
@@ -1812,13 +1819,13 @@ impl Prop {
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            let stall_row: Vec<Option<f64>> = (0..m).map(|i| stalls[winners[i]][i]).collect();
-            let alpha_limit = attack_limits(&rr, &alpha_base, &stall_row);
+            let lift_row: Vec<Option<(f64, f64)>> = (0..m).map(|i| lift_rows[winners[i]][i]).collect();
+            let alpha_range = attack_range(&rr, &alpha_base, &lift_row);
             seeds.push(PassSeed {
                 label: "m(r) per-station".into(),
                 camber: m_dist,
                 alpha_base,
-                alpha_limit,
+                alpha_range,
                 start: None,
             });
         }
@@ -1839,7 +1846,7 @@ impl Prop {
                         label: "prev".to_string(),
                         camber: prev.camber_dist.clone(),
                         alpha_base: prev.alpha_base.clone(),
-                        alpha_limit: prev.alpha_limit.clone(),
+                        alpha_range: prev.alpha_range.clone(),
                         start: Some(prev.design_x.clone()),
                     },
                 );
@@ -1900,7 +1907,7 @@ impl Prop {
                                 &seed.label,
                                 &seed.camber,
                                 &seed.alpha_base,
-                                &seed.alpha_limit,
+                                &seed.alpha_range,
                                 seed.start.as_deref(),
                                 eval_pb,
                             )
@@ -1938,7 +1945,7 @@ impl Prop {
                     &seed.label,
                     &seed.camber,
                     &seed.alpha_base,
-                    &seed.alpha_limit,
+                    &seed.alpha_range,
                     seed.start.as_deref(),
                     &eval_pb,
                 ) {
@@ -2046,7 +2053,7 @@ impl Prop {
             |da: f64,
              elems: &mut Vec<BladeElement<FoilFamily>>|
              -> (lift_line::LiftLineResult, Vec<f64>) {
-                let alphas = attack_angles(&win.alpha_base, &win.alpha_limit, da, &unload);
+                let alphas = attack_angles(&win.alpha_base, &win.alpha_range, da, &unload);
                 let stations: Vec<lift_line::Station> = (0..m)
                     .map(|i| lift_line::Station {
                         r: rr[i],
@@ -2067,7 +2074,7 @@ impl Prop {
         // loading.
         let physical =
             |r: &lift_line::LiftLineResult| -> bool { state_defect(r, &rr, u_0, omega) == 0.0 };
-        let da_max = largest_offset(&win.alpha_base, &win.alpha_limit);
+        let da_max = largest_offset(&win.alpha_base, &win.alpha_range);
         let target = q_target.max(1.0e-9);
         // Solve the exported spline's scale so the smoothed blade absorbs
         // exactly the target torque: the scale is the spline's one free
@@ -2216,7 +2223,7 @@ impl Prop {
         // near its limit without a usable state; export the state the
         // optimizer measured then, with its twists and operating point.
         let (q, t) = if !exported {
-            let pass_alphas = attack_angles(&win.alpha_base, &win.alpha_limit, win.da, &unload);
+            let pass_alphas = attack_angles(&win.alpha_base, &win.alpha_range, win.da, &unload);
             for (i, be) in elements.iter_mut().enumerate() {
                 be.set_twist(win.phis[i] + pass_alphas[i]);
             }
@@ -2684,8 +2691,8 @@ struct PassSeed {
     camber: Vec<f64>,
     /// Smoothed best-L/D attack angle per station, floored at zero lift.
     alpha_base: Vec<f64>,
-    /// Largest attack angle per station (see [`attack_limits`]).
-    alpha_limit: Vec<f64>,
+    /// Smallest and largest attack angle per station (see [`attack_range`]).
+    alpha_range: Vec<(f64, f64)>,
     /// Warm-start controls for the first Nelder-Mead run: only for the
     /// previous operating point's incumbent design (see [`Prop::prev_win`]).
     start: Option<Vec<f64>>,
@@ -2704,7 +2711,7 @@ struct PassOutcome {
     label: String,
     da: f64,
     alpha_base: Vec<f64>,
-    alpha_limit: Vec<f64>,
+    alpha_range: Vec<(f64, f64)>,
     phis: Vec<f64>,
     chords: Vec<f64>,
     camber_dist: Vec<f64>,
@@ -2832,18 +2839,23 @@ mod tests {
     }
 
     #[test]
-    fn attack_angles_stop_at_the_sections_maximum_lift() {
+    fn attack_angles_stop_at_zero_and_at_maximum_lift() {
         let rr: Vec<f64> = (0..6).map(|i| 0.02 * (i + 1) as f64).collect();
         let base = vec![0.05; 6];
-        let limit = attack_limits(&rr, &base, &[Some(0.14); 6]);
-        let da_max = largest_offset(&base, &limit);
+        let range = attack_range(&rr, &base, &[Some((-0.03, 0.14)); 6]);
+        let da_max = largest_offset(&base, &range);
         assert!((da_max - 0.09).abs() < 1.0e-9);
-        for a in attack_angles(&base, &limit, da_max + 0.2, &[1.0; 6]) {
+        for a in attack_angles(&base, &range, da_max + 0.2, &[1.0; 6]) {
             assert!((a - 0.14).abs() < 1.0e-9);
         }
+        // Shedding load never turns a station into a brake.
+        for a in attack_angles(&base, &range, DA_MIN, &[1.0; 6]) {
+            assert!((a + 0.03).abs() < 1.0e-9);
+        }
         // Without a simulated polar the margin over best L/D applies.
-        let limit = attack_limits(&rr, &base, &[None; 6]);
-        assert!((largest_offset(&base, &limit) - DA_MAX_UNSIMULATED).abs() < 1.0e-9);
+        let range = attack_range(&rr, &base, &[None; 6]);
+        assert!((largest_offset(&base, &range) - DA_MAX_UNSIMULATED).abs() < 1.0e-9);
+        assert!(attack_angles(&base, &range, DA_MIN, &[1.0; 6]).iter().all(|a| a.abs() < 1.0e-9));
     }
 
     #[test]
