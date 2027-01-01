@@ -336,6 +336,10 @@ pub struct Prop {
     /// Set when the most recent lifting-line design's exported blade has no
     /// usable flow solution of its own (see [`UNVERIFIED_NOTE`]).
     unverified: bool,
+    /// Share of the exported blade's thrust computed from sections' own
+    /// simulated polars, not from fills or the flat plate.  Lifting-line
+    /// designs only.
+    pub simulated_thrust_share: Option<f64>,
 }
 
 /// How many times the mechanical law is sized (and the blade designed again).
@@ -383,6 +387,7 @@ impl Prop {
             mech_tip_deflection: None,
             prev_win: None,
             unverified: false,
+            simulated_thrust_share: None,
         }
     }
 
@@ -2321,6 +2326,22 @@ impl Prop {
         };
         let trimmed = trim_pitch(q_trim, seed, &mut analyse);
         self.unverified = trimmed.is_none();
+        self.simulated_thrust_share = trimmed.as_ref().map(|(_, r)| {
+            let total: f64 = r.d_thrust.iter().map(|dt| dt.abs()).sum();
+            let own: f64 = (0..m)
+                .map(|i| {
+                    let v = (omega * rr[i]).hypot(u_0);
+                    r.d_thrust[i].abs() * elements[i].fs.simulated_share(v)
+                })
+                .sum();
+            own / total.max(1.0e-12)
+        });
+        if let Some(share) = self.simulated_thrust_share {
+            crate::dprintln!(
+                "{:.1}% of the thrust comes from simulated polars, the rest from filled ones or the flat plate",
+                100.0 * share
+            );
+        }
         let (q, t) = match trimmed {
             Some((pitch, r)) => {
                 for (i, be) in elements.iter_mut().enumerate() {

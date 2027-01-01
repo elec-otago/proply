@@ -99,6 +99,11 @@ struct Performance {
     /// the ideal actuator disk.
     figure_of_merit: f64,
     tip_speed_mps: f64,
+    /// Percentage of the thrust computed from the sections' own simulated
+    /// polars; the rest rests on polars filled in from other Reynolds
+    /// numbers, or on the flat plate.  Lifting-line designs only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulated_polars_percent: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -237,6 +242,9 @@ pub fn summary(
             propulsive_efficiency: r6(eta_prop),
             figure_of_merit: r6(fom),
             tip_speed_mps: r6(omega * param.radius),
+            simulated_polars_percent: p
+                .simulated_thrust_share
+                .map(|share| (1000.0 * share).round() / 10.0),
         },
         sections,
     };

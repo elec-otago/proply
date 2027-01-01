@@ -79,8 +79,8 @@ const N_CRIT_HIGH_RE: f64 = 9.0;
 /// 2: sections are simulated on the 0.01 shape grid their key names, and
 /// incomplete sweeps are re-run outwards from zero lift.
 /// 3: thick cambered sections no longer fail in rust-foil, the trailing edge
-/// closes without a kink, outlines have [`POLAR_POINTS`] per side, and points
-/// are dropped by [`cd_floor`].
+/// closes without a kink, sweeps run outwards from zero on the outlines of
+/// [`POLAR_POINTS`], and points are dropped by [`cd_floor`].
 const POLAR_VERSION: u32 = 3;
 
 /// The cache key of one simulated polar bucket (see [`POLAR_VERSION`]).
@@ -766,45 +766,42 @@ impl<F: FoilLike> FoilSimulator<F> {
 }
 
 /// Simulate a section's polar.  Whether the viscous solve converges is partly
-/// luck, so an incomplete sweep is tried again in other ways; what comes back
-/// may still be incomplete.
-///
-/// XFOIL marches a sweep, each point starting from the previous solution, so
-/// one that starts deep in negative stall can fail wholesale or lose a wide
-/// stretch of angles.  The second try goes outwards from zero, where the
-/// boundary layer is easiest to start, and the third combines the two.  Then
-/// the same again on the other outlines of [`POLAR_POINTS`], and as a last
-/// resort everything that converged is put together.
+/// luck, so a section whose sweep comes back incomplete is tried again on the
+/// other outlines of [`POLAR_POINTS`], and as a last resort all that converged
+/// is put together.  What comes back may still be incomplete.
 fn simulate_section(foil: &impl FoilLike, reynolds: f64) -> StoredPolar {
     let mut all: Option<StoredPolar> = None;
     for n_points in POLAR_POINTS {
         let (x, y) = prepare_airfoil_coords(foil, n_points);
-        let upward = sweep_section(&x, &y, reynolds, &[(-20.0, 20.0, 80)]);
-        if polar_is_usable(&upward) {
-            return upward;
+        // Each point starts from the previous solution, so sweep outwards
+        // from zero, where the boundary layer is easiest to start.  Starting
+        // in deep negative stall lost a third of the sections.
+        let polar = sweep_section(&x, &y, reynolds, &[(0.0, -0.5, 41), (0.5, 0.5, 39)]);
+        if polar_is_usable(&polar) {
+            return polar;
         }
-        let outward = sweep_section(&x, &y, reynolds, &[(0.0, -20.5, 41), (0.0, 20.0, 40)]);
-        if polar_is_usable(&outward) {
-            return outward;
-        }
-        let both = merge_sweeps(outward, &upward);
+        let both = match all {
+            Some(earlier) => merge_sweeps(earlier, &polar),
+            None => polar,
+        };
         if polar_is_usable(&both) {
             return both;
         }
-        all = Some(match all {
-            Some(finer) => merge_sweeps(finer, &both),
-            None => both,
-        });
+        all = Some(both);
     }
     all.expect("POLAR_POINTS is not empty")
 }
 
-/// Run the alpha sweeps `(start, end, steps)` (degrees), each on a fresh
+/// Give a sweep up after this many angles in a row without a solution: it is
+/// then past the stall, where each failure costs more than ten good points.
+const MAX_FAILURES: usize = 6;
+
+/// Run the alpha sweeps `(start, step, points)` (degrees), each on a fresh
 /// solver, and return the converged points in ascending alpha, without those
 /// of impossibly low drag ([`cd_floor`]).
 fn sweep_section(x: &[f64], y: &[f64], reynolds: f64, sweeps: &[(f64, f64, usize)]) -> StoredPolar {
     let mut points: Vec<(f64, f64, f64)> = Vec::new();
-    for &(start, end, steps) in sweeps {
+    for &(start, step, n) in sweeps {
         let mut xf = rust_foil::XFoil::new();
         xf.set_show_output(false);
         xf.set_airfoil(x, y);
@@ -818,10 +815,22 @@ fn sweep_section(x: &[f64], y: &[f64], reynolds: f64, sweeps: &[(f64, f64, usize
         } else {
             N_CRIT_HIGH_RE
         });
-        for (alpha_deg, cl, cd, _cm, _cp, converged) in xf.aseq(start, end, steps) {
+        let mut failures = 0;
+        for i in 0..n {
+            let alpha_deg = start + step * i as f64;
+            // A sweep of one point, continuing from the solver's last state.
+            let (_, cl, cd, _, _, converged) = xf.aseq(alpha_deg, alpha_deg + step, 1)[0];
             if converged && cl.is_finite() && cd > cd_floor(reynolds) {
                 points.push((alpha_deg * DEG2RAD, cl, cd));
+                failures = 0;
+                continue;
             }
+            failures += 1;
+            if failures >= MAX_FAILURES {
+                break;
+            }
+            // A failed solution is a bad start for the next point.
+            xf.reset_bls();
         }
     }
     ascending(points)
@@ -855,10 +864,10 @@ fn ascending(mut points: Vec<(f64, f64, f64)>) -> StoredPolar {
 
 /// Points per side of the outlines the polars are simulated on, in the order
 /// they are tried.  The outline points become the panel nodes, so this sets
-/// the resolution: with 42, thin or strongly cambered sections above
-/// Re ~ 5e5 lost most of their sweep; 70 converges there, and usually sooner.
-/// Some thin sections only converge on a coarser outline.
-const POLAR_POINTS: [usize; 3] = [70, 55, 42];
+/// the resolution and the cost: 42 is within 3% of the best L/D at 100 and
+/// takes a third of the time of 70.  The finer ones converge for most of the
+/// thin sections above Re ~ 5e5 that fail on it.
+const POLAR_POINTS: [usize; 3] = [42, 70, 55];
 
 /// Build the airfoil coordinate pair fed to rust-foil for a polar sweep: from
 /// the trailing edge along the lower surface, around the leading edge (a
@@ -1329,8 +1338,9 @@ mod tests {
         // every design pass used to dominate warm runs (the honda cache
         // held 29 such polars of 348; a re-run spent ~90% of its time
         // re-simulating them).  If the code regressed and re-swept, the
-        // *real* polar (cd ~ 0.008 at 5°) would come back instead of the
-        // flat-plate fallback, and this assertion fails.
+        // *real* polar would come back instead of the flat-plate fallback.
+        // (What an evaluation then uses may be filled in from other Reynolds
+        // numbers: see `failed_sweeps_use_the_fill_and_say_so`.)
         let chord = 0.06;
         let v = 22.0; // Re ~ 87k, between two buckets
         // A foil configuration no other test uses, so the session-wide
@@ -1357,20 +1367,16 @@ mod tests {
                 .unwrap()
                 .insert(key, StoredPolar { alpha, cl, cd });
         }
-        let a = 5.0 * DEG2RAD;
-        let cd = fs.get_cd(v, a);
-        let cd_expected = {
-            // Blended between the two buckets, each with its own friction.
-            let (lo, hi, w) = re_bracket(re_raw);
-            let at = |i| unsimulated_section(a, 0.14, re_grid(i)).1;
-            (1.0 - w) * at(lo) + w * at(hi)
-        };
-        assert!(
-            (cd - cd_expected).abs() < 1.0e-12,
-            "cd {} should be the flat-plate fallback {} (a stored degenerate polar must not be re-simulated)",
-            cd,
-            cd_expected
-        );
+        for g in [re_grid(lo), re_grid(hi)] {
+            assert!(
+                matches!(*fs.simulated_polar(g), BucketPolar::FlatPlate { cd0 }
+                    if cd0 == section_drag(0.14, g)),
+                "a stored degenerate polar must not be re-simulated"
+            );
+            let store = store.lock().unwrap();
+            let kept = store.get(&bucket_cache_key(&f.hash(), g)).unwrap();
+            assert!(kept.cd.iter().all(|&cd| cd == 1.0e-9), "stored sweep replaced");
+        }
     }
 
     #[test]
@@ -1525,7 +1531,7 @@ mod tests {
         for (camber, t) in [(0.04, 0.14), (0.04, 0.20), (0.06, 0.16)] {
             let f = Naca4::new(1.0, t, camber, 0.4);
             let (x, y) = prepare_airfoil_coords(&f, POLAR_POINTS[0]);
-            let p = sweep_section(&x, &y, 2.0e5, &[(0.0, 4.0, 4)]);
+            let p = sweep_section(&x, &y, 2.0e5, &[(0.0, 1.0, 5)]);
             assert!(p.alpha.len() >= 4, "m={camber} t={t}: {} points", p.alpha.len());
             assert!(p.cl.iter().all(|cl| (0.2..1.4).contains(cl)), "m={camber} t={t}: {:?}", p.cl);
             assert!(p.cd.iter().all(|cd| (0.008..0.04).contains(cd)), "m={camber} t={t}: {:?}", p.cd);
