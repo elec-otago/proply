@@ -1,4 +1,35 @@
 # CHANGES
+## 2027-01-01 — The optimiser ranks designs by thrust at a tightly matched torque
+
+### proply-rs
+
+Proposal 2 of [PROPOSALS.md](PROPOSALS.md).  No gallery prop loses more than
+0.3% of its thrust at the same torque; most gain 0.1-4.6%.
+
+- **The score is thrust against the ideal disk** (`design_score`), less 1.5
+  times the relative torque error.  It was `1000*err - thrust` in newtons, so
+  a 1% torque error outweighed the whole thrust of a small prop, and blades
+  short of the torque were ranked by torque alone.
+- **Torque is matched to 0.2%** with Brent's method; trials were accepted at
+  up to 3%.  A target that cannot be reached is reported as such, with the
+  closest usable state, and any design that meets its torque beats any that
+  does not.
+- **Stations stop at their section's maximum lift**, not at a fixed 0.12 rad
+  over the best-L/D angle.  Past the stall the section model turns into a flat
+  plate, which never stalls, so designs could lean on lift that is not there.
+- **The search starts inside its bounds**, and from a mid-range chord as well
+  as the full one.  Three of its four starting points were out of bounds.
+- **Trials without a usable state are graded** by how far off they are.  They
+  all scored the same.
+- **The exported chord keeps to its cap.**  A blade short of its torque was
+  exported with up to twice its chord, whatever `tip_chord` said.
+- ntm_propdrive_42_48_650kv absorbs its design torque (it was at 350% of it,
+  with a warning).  rotax_912_uls makes 920 N from 274 N m where it made 826 N
+  from 335 N m with stalled sections; it now warns that its 6% thick sections
+  cannot absorb the full torque within the chord cap.
+- Designs are faster with warm polars, apart from rotax_912_uls (24 s, was
+  18 s).
+
 ## 2026-12-31 — Section-model corrections and input validation
 
 ### proply-rs

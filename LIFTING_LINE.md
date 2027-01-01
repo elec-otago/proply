@@ -313,6 +313,8 @@ against the textbook `½ρV²c(cl cosφ − cd sinφ)` form).
 - circulation and flow sanity filters (`state_defect`) reject candidates
   whose solves left spurious states.  Rejected blades score behind all
   usable ones, ordered by how far their best state is from being usable;
+- the exported chord is a smooth fit of the winning one, scaled to settle the
+  torque but never up past the chord cap;
 - the winning blade's exported geometry is verified by a cold re-solve
   (and a design-branch re-match when the cold state misses), with a
   fallback to the optimizer's warm state when no physical re-solve of

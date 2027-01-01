@@ -108,6 +108,16 @@ fn design_score(thrust: f64, torque: f64, q_target: f64, ideal: &IdealDisk) -> f
     score.min(SCORE_UNUSABLE - 1.0)
 }
 
+/// Whether design `a` ranks before `b`, each given as (meets the torque,
+/// score): any design that meets the torque beats any that does not.
+fn ranks_before(a: (bool, f64), b: (bool, f64)) -> bool {
+    if a.0 != b.0 {
+        a.0
+    } else {
+        a.1 < b.1
+    }
+}
+
 /// The attack angles (rad) at offset `da` over the best-L/D angles `base`,
 /// each held at its section's `limit`, faded out at the root by `unload`.
 fn attack_angles(base: &[f64], limit: &[f64], da: f64, unload: &[f64]) -> Vec<f64> {
@@ -1434,19 +1444,23 @@ impl Prop {
                 .map(|k| CH_FLOOR * (cap_ctl[k] / CH_FLOOR).powf(x[k].clamp(0.0, 1.0)))
                 .collect()
         };
-        // The best blade seen that meets the torque.  It is the result even
-        // if one that misses the target scores better.
-        let best_met = RefCell::new(None::<(f64, Vec<f64>)>);
+        // The best blade seen, with the state it was measured in.  One that
+        // meets the torque ranks before any that does not.
+        let best_seen = RefCell::new(None::<(bool, f64, Vec<f64>, Matched)>);
         let obj = |x: &[f64]| -> f64 {
             let matched = meet_torque(&controls_at(x), &mut state.borrow_mut(), TORQUE_TOL);
             pb.inc(1);
             let score = matched.score(q_target, &ideal);
-            if let TorqueMatch::Met(b) = &matched {
-                pb.set_message(format!("{}: T={:.3} Q={:.4}", label, b.t, b.q));
-                let mut best = best_met.borrow_mut();
-                if best.as_ref().is_none_or(|(s, _)| score < *s) {
-                    *best = Some((score, x.iter().map(|v| v.clamp(0.0, 1.0)).collect()));
-                }
+            let (met, b) = match matched {
+                TorqueMatch::Met(b) => (true, b),
+                TorqueMatch::OutOfReach(b) => (false, b),
+                TorqueMatch::Unusable(_) => return score,
+            };
+            pb.set_message(format!("{}: T={:.3} Q={:.4}", label, b.t, b.q));
+            let mut best = best_seen.borrow_mut();
+            if best.as_ref().is_none_or(|(m, s, ..)| ranks_before((met, score), (*m, *s))) {
+                let x = x.iter().map(|v| v.clamp(0.0, 1.0)).collect();
+                *best = Some((met, score, x, b));
             }
             score
         };
@@ -1519,26 +1533,28 @@ impl Prop {
                 break;
             }
         }
-        if let Some((_, x)) = best_met.borrow_mut().take() {
-            best_x = x;
-        }
+        let Some((mut met, mut f, design_x, mut b)) = best_seen.borrow_mut().take() else {
+            crate::dprintln!("lift-line camber {}: no usable design", label);
+            return None;
+        };
 
         // Measure the winner with a tighter torque match, so that the
-        // candidates compete on thrust at the same torque.
+        // candidates compete on thrust at the same torque.  The match can
+        // settle on another branch of the flow: keep the state the search
+        // found unless the new one is as good.
         let mut elements = std::mem::take(&mut *state.borrow_mut());
-        let controls = controls_at(&best_x);
-        let (met, b) = match meet_torque(&controls, &mut elements, TORQUE_TOL_FINAL) {
-            TorqueMatch::Met(b) => (true, b),
-            TorqueMatch::OutOfReach(b) => (b.err <= TORQUE_TOL, b),
-            TorqueMatch::Unusable(_) => {
-                crate::dprintln!("lift-line camber {}: no usable design", label);
-                return None;
+        let controls = controls_at(&design_x);
+        da_hint.borrow_mut().0 = b.da;
+        *pg.borrow_mut() = b.gamma.clone();
+        if let TorqueMatch::Met(again) = meet_torque(&controls, &mut elements, TORQUE_TOL_FINAL) {
+            let score = design_score(again.t, again.q, q_target, &ideal);
+            if !met || score <= f + 1.0e-3 {
+                (met, f, b) = (true, score, again);
             }
-        };
+        }
         // Leave the elements on the adopted state, not the last sample.
         eval(&controls, b.da, &mut elements, &b.gamma);
         let chords: Vec<f64> = elements.iter().map(|be| be.foil.borrow().chord()).collect();
-        let f = design_score(b.t, b.q, q_target, &ideal);
         crate::dprintln!(
             "lift-line camber {}: T={:.4} Q={:.4} (err {:.2}%{}, score {:.5}) da={:.3} of {:.3}, x=[{}]",
             label,
@@ -1549,7 +1565,7 @@ impl Prop {
             f,
             b.da,
             da_max,
-            best_x.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(" ")
+            design_x.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(" ")
         );
         Some(PassOutcome {
             f,
@@ -1564,7 +1580,7 @@ impl Prop {
             chords,
             camber_dist: camber_dist.to_vec(),
             gamma: b.gamma,
-            design_x: best_x,
+            design_x,
         })
     }
 
@@ -1892,7 +1908,7 @@ impl Prop {
         // Any design that meets the torque beats any that does not.
         let mut win = match outcomes
             .into_iter()
-            .min_by(|a, b| b.met.cmp(&a.met).then(a.f.total_cmp(&b.f)))
+            .reduce(|a, b| if ranks_before((b.met, b.f), (a.met, a.f)) { b } else { a })
         {
             Some(w) => w,
             // No candidate produced a usable design (every pass failed to
@@ -2031,6 +2047,17 @@ impl Prop {
         // multiplicative iteration on the measured Q (each step a full
         // cold da re-match) converges in a few rounds.  The reported
         // operating point is then the smoothed, scaled blade's own state.
+        //
+        // The chord caps hold for the exported blade too: the scale stops
+        // where a station reaches its cap.  Smoothing alone can leave the
+        // chord a few percent over it; scaling must not add to that.
+        let scale_max = (0..m)
+            .map(|i| {
+                let cap = max_chord(&self.param, n_blades, rr[i], 0.0).max(CH_FLOOR);
+                cap / chord_shape[i].max(CH_FLOOR)
+            })
+            .fold(2.0, f64::min)
+            .max(1.0);
         let set_chords = |elems: &mut Vec<BladeElement<FoilFamily>>, scale: f64| {
             for (i, be) in elems.iter_mut().enumerate() {
                 fit_station(&mut be.foil.borrow_mut(), &self.param, self.mech_thickness_law.as_ref(), rr[i], chord_shape[i] * scale);
@@ -2159,7 +2186,7 @@ impl Prop {
                 if !exported || err <= 2.0e-3 {
                     break;
                 }
-                let next = (scale * q_target / res.torque.max(1.0e-9)).clamp(0.5, 2.0);
+                let next = (scale * q_target / res.torque.max(1.0e-9)).clamp(0.5, scale_max);
                 if (next - scale).abs() / scale < 2.0e-3 {
                     break;
                 }
@@ -2749,6 +2776,10 @@ mod tests {
         // Regression: of these two blades short of the torque, the one with
         // more thrust from less torque lost, ranked by its torque error.
         assert!(score(99.76, 12.38) < score(81.20, 13.18));
+        // A blade that meets the torque ranks before one that does not.
+        assert!(ranks_before((true, -0.2), (false, -0.6)));
+        assert!(!ranks_before((false, -0.6), (true, -0.2)));
+        assert!(ranks_before((false, -0.6), (false, -0.2)));
         // Missing the target never pays, even at the best possible rate: an
         // ideal rotor's thrust follows its power.
         let mut last = score(ideal.thrust, q_target);
@@ -3208,6 +3239,23 @@ mod tests {
             q_target
         );
         assert!(q < 0.5, "torque {} not bounded", q);
+    }
+
+    #[test]
+    fn exported_blade_keeps_to_its_chord_cap() {
+        // Regression: a blade that could not absorb the torque within its
+        // chord cap was exported with up to twice the chord (rotax_912_uls:
+        // 26% over its `tip_chord` limit) instead of being reported short.
+        let mut prop = test_prop();
+        prop.radial_steps = 12;
+        prop.set_plate_mode(true);
+        let (q, _t, err) = prop.lift_line_design(12000.0, 0.2, None);
+        assert!(q > 0.0 && err > 0.05, "torque {q} (error {err}) should be out of reach");
+        for be in &prop.blade_elements {
+            let cap = max_chord(&prop.param, prop.n_blades, be.r, 0.0).max(CH_FLOOR);
+            let chord = be.foil.borrow().chord();
+            assert!(chord < 1.1 * cap, "r = {}: chord {chord} over its cap {cap}", be.r);
+        }
     }
 
     #[test]
