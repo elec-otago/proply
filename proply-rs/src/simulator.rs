@@ -425,6 +425,10 @@ pub struct FoilSimulator<F: FoilLike> {
     air: Air,
 }
 
+/// Mach number above which the polars are not used, only the analytic model of
+/// an unsimulated section.
+const MACH_MAX: f64 = 0.97;
+
 /// Sections this thick (fraction of chord) are not simulated: none of the
 /// 1140 polars the gallery asked for at or above it was usable, against 99%
 /// of those below 40%.
@@ -498,7 +502,7 @@ impl<F: FoilLike> FoilSimulator<F> {
         }
         let (ma, re) = (self.mach(v), self.reynolds(v));
         let t = self.foil.borrow().thickness();
-        if ma > 0.97 || re < RE_FLAT_PLATE {
+        if ma > MACH_MAX || re < RE_FLAT_PLATE {
             return unsimulated_section(alpha, t, re);
         }
         if re < RE_MIN {
@@ -520,7 +524,7 @@ impl<F: FoilLike> FoilSimulator<F> {
             return None;
         }
         let (ma, re) = (self.mach(v), self.reynolds(v));
-        if ma > 0.97 || re < RE_FLAT_PLATE {
+        if ma > MACH_MAX || re < RE_FLAT_PLATE {
             return None;
         }
         let (lo, hi, w) = re_bracket(re.max(RE_MIN));
@@ -539,7 +543,7 @@ impl<F: FoilLike> FoilSimulator<F> {
             return 0.0;
         }
         let (ma, re) = (self.mach(v), self.reynolds(v));
-        if ma > 0.97 || re < RE_FLAT_PLATE {
+        if ma > MACH_MAX || re < RE_FLAT_PLATE {
             return 0.0;
         }
         let own = |k: usize| match *self.simulated_polar(re_grid(k)) {
@@ -623,22 +627,19 @@ impl<F: FoilLike> FoilSimulator<F> {
 
         let hash = self.foil.borrow().hash();
         let ck = bucket_cache_key(&hash, reynolds);
-        // A key this session (or a previous run — see
-        // load_persisted_bad_keys) already proved degenerate: skip the
-        // store and the sweep entirely — the flat-plate fallback is what
-        // the sweep would have returned anyway.
-        if bad_keys().lock().unwrap().contains(&ck) {
-            let plate = Rc::new(fallback());
-            self.polars.borrow_mut().insert(key, plate.clone());
-            return plate;
-        }
         let cached = {
             let store = self.store.lock().unwrap();
             store.get(&ck).cloned()
         };
         let polar = match &cached {
-            None if thickness >= UNSIMULATED_THICKNESS => fallback(),
+            // A good stored polar counts, even where an earlier run's sweep
+            // failed: the store may have been improved or shared since.
             Some(p) if polar_is_usable(p) => BucketPolar::from_sweep(p),
+            None if thickness >= UNSIMULATED_THICKNESS => fallback(),
+            // This session (or a previous run — see
+            // load_persisted_bad_keys) already proved the key degenerate:
+            // skip the sweep, which would end in this fallback too.
+            _ if bad_keys().lock().unwrap().contains(&ck) => fallback(),
             _ => {
                 // Claim the key (blocking while another thread simulates
                 // it), then inspect the store once the claim is ours — the
@@ -715,7 +716,8 @@ impl<F: FoilLike> FoilSimulator<F> {
     /// The Reynolds-grid buckets (warm targets) an evaluation at
     /// speed `v` will consult: the two grid buckets bracketing the foil's
     /// raw Reynolds number there (the low-Re blend zone needs only the
-    /// first bucket; below the blend floor nothing is simulated).
+    /// first bucket; below the blend floor, and above the Mach number the
+    /// polars are used up to, nothing is simulated).
     /// Split out so a worker pool can deduplicate its queue on these —
     /// adjacent stations share bracketing buckets, and per-station tasks
     /// would otherwise pile every worker onto the same first bucket.
@@ -724,7 +726,7 @@ impl<F: FoilLike> FoilSimulator<F> {
             return Vec::new();
         }
         let re = self.reynolds(v);
-        if re < RE_FLAT_PLATE {
+        if self.mach(v) > MACH_MAX || re < RE_FLAT_PLATE {
             return Vec::new(); // analytic branch: nothing is simulated
         }
         if re < RE_MIN {
@@ -993,6 +995,10 @@ mod tests {
             vec![RE_MIN]
         );
         assert!(fs.warm_plan(v_for(RE_FLAT_PLATE * 0.9)).is_empty());
+        // Above the Mach limit the evaluation uses no polar either.
+        let sound = crate::air::SOUND_0;
+        assert!(!fs.warm_plan(0.9 * sound).is_empty());
+        assert!(fs.warm_plan(sound).is_empty());
     }
 
     #[test]
@@ -1398,6 +1404,24 @@ mod tests {
             let kept = store.get(&bucket_cache_key(&f.hash(), g)).unwrap();
             assert!(kept.cd.iter().all(|&cd| cd == 1.0e-9), "stored sweep replaced");
         }
+    }
+
+    #[test]
+    fn a_good_stored_polar_beats_a_stale_bad_key() {
+        // Regression: a key in the sidecar hid the store's polar for good,
+        // even after the store was regenerated.  (A section no other test
+        // uses: the bad keys are shared by the whole process.)
+        let f = Naca4::new(0.05, 0.13, 0.03, 0.3);
+        let store = test_store();
+        seed_bucket(&f, &store, re_grid(8), 0.8);
+        let bad = |k: usize| bucket_cache_key(&f.hash(), re_grid(k));
+        bad_keys().lock().unwrap().extend([bad(8), bad(9)]);
+        let fs = FoilSimulator::new(Rc::new(RefCell::new(f.clone())), store.clone());
+        assert!(matches!(*fs.simulated_polar(re_grid(8)), BucketPolar::Sweep { .. }));
+        // Without a stored polar the key still saves the sweep.
+        assert!(matches!(*fs.simulated_polar(re_grid(9)), BucketPolar::FlatPlate { .. }));
+        assert!(store.lock().unwrap().get(&bad(9)).is_none());
+        bad_keys().lock().unwrap().retain(|k| *k != bad(8) && *k != bad(9));
     }
 
     #[test]

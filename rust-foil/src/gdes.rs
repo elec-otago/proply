@@ -53,6 +53,8 @@ pub fn abcopy(xf: &mut Xfoil, lconf: bool) {
                 xf.y[j] = xf.y[j + 1];
             }
             xf.n -= 1;
+            // The point that moved up may be another copy.
+            continue;
         }
         if i >= xf.n {
             scalc(&xf.x[..xf.n], &xf.y[..xf.n], &mut xf.s[..xf.n]);

@@ -186,13 +186,10 @@ fn largest_offset(base: &[f64], range: &[(f64, f64)]) -> f64 {
 }
 
 /// Inboard fraction of the blade span (hub → tip) over which the
-/// prescribed attack angle ramps down to zero at the hub.  The discrete
-/// wake's root rings make the model's inflow inboard of the first loaded
-/// stations unphysical (reversed flow, ui/(ωr) ~ -1 at the hub for
-/// high-loading micro rotors), and the exported twist inherits the
-/// artifact as a violent root washout.  Unloading the band (alpha → 0
-/// smoothly at the hub) removes the root rings, so the inboard flow and
-/// the twist become the smooth interior of the outer wake.
+/// prescribed attack angle ramps down to zero at the hub.  The circulation
+/// vanishes at the hub anyway ([`lift_line::HUB_RAMP_FRAC`]), so an attack
+/// angle there gives no lift, only drag; ramping it down lets the root's
+/// twist follow the inflow.
 const ROOT_UNLOAD_FRAC: f64 = 0.22;
 
 /// Smoothstep (C1) root-unload weight per station: 0 at the hub, 1 past
@@ -713,7 +710,7 @@ impl Prop {
         self.blade_elements.clear();
         let u_0 = self.param.forward_airspeed;
 
-        let dv_goal = optimize::dv_from_thrust(thrust, self.param.radius, u_0);
+        let dv_goal = optimize::dv_from_thrust(thrust, self.param.radius, u_0, self.param.air().rho);
         let radial_points: Vec<f64> = (0..self.radial_steps)
             .map(|i| {
                 self.param.radius
@@ -898,7 +895,8 @@ impl Prop {
     ///
     /// When a sized blade has no usable state at this operating point (only
     /// unattached/diverged flow states), the design it was sized on is put
-    /// back — its blade *and* its law — with a note saying so.
+    /// back — its blade, its law *and* what is reported about it — with a note
+    /// saying so.
     pub fn redesign_mechanical(
         &mut self,
         first: DesignResult,
@@ -911,10 +909,15 @@ impl Prop {
             if !self.size_mechanical_thickness() {
                 break;
             }
+            // The re-design starts from the incumbent, so that stays in place.
+            let incumbent = self.prev_win.clone();
+            let report = (self.unverified, self.simulated_thrust_share, self.stalled_stations);
             let blade = std::mem::take(&mut self.blade_elements);
             let sized = redesign(self);
             if !(sized.torque > 0.0 || sized.warning.is_none()) {
                 self.blade_elements = blade;
+                self.prev_win = incumbent;
+                (self.unverified, self.simulated_thrust_share, self.stalled_stations) = report;
                 (self.mech_thickness_law, self.mech_tip_deflection) = previous;
                 if round == 0 {
                     current.warning = Some(join_notes(
@@ -1128,10 +1131,13 @@ impl Prop {
 
     /// The RPM at which the finished lifting-line blade and the motor, at full
     /// voltage `volts`, deliver the same torque: where it really settles when
-    /// the blade misses its design torque.  `None` when the blade has no
-    /// solution on the way there.
+    /// the blade misses its design torque.  Lifting-line designs only.  `None`
+    /// when there is no blade, or it has no usable state there.
     pub fn settling_rpm(&self, motor: &crate::motor::Motor, volts: f64) -> Option<f64> {
         let elements = &self.blade_elements;
+        if elements.len() < 2 {
+            return None;
+        }
         let rr: Vec<f64> = elements.iter().map(|be| be.r).collect();
         let stations: Vec<Station> = elements
             .iter()
@@ -1143,14 +1149,16 @@ impl Prop {
             .collect();
         let fs: Vec<&FoilSimulator<FoilFamily>> = elements.iter().map(|be| &be.fs).collect();
         let annuli = lift_line::annuli(&rr, self.n_blades);
+        let u_0 = self.param.forward_airspeed;
+        let analyse = |rpm: f64| {
+            lift_line::analyse_annuli(&stations, optimize::rpm2omega(rpm), u_0, &fs, &annuli)
+        };
         // The motor's spare torque falls steadily with RPM, to below zero at
-        // the no-load speed.
+        // the no-load speed.  Far below the settling speed the blade may brake
+        // harder than momentum theory covers; that still says which way to go.
         let spare = |rpm: f64| -> Option<f64> {
-            let omega = optimize::rpm2omega(rpm);
-            let blade = lift_line::analyse_annuli(
-                &stations, omega, self.param.forward_airspeed, &fs, &annuli,
-            );
-            blade.converged.then(|| motor.torque_at(rpm, volts) - blade.torque)
+            let blade = analyse(rpm);
+            blade.closed.then(|| motor.torque_at(rpm, volts) - blade.torque)
         };
         let (mut lo, mut hi) = (0.3 * motor.get_rpm(0.0, volts), motor.get_rpm(0.0, volts));
         if spare(lo)? < 0.0 {
@@ -1164,7 +1172,18 @@ impl Prop {
                 hi = mid;
             }
         }
-        Some(0.5 * (lo + hi))
+        let rpm = 0.5 * (lo + hi);
+        (state_defect(&analyse(rpm), &rr, u_0, optimize::rpm2omega(rpm)) == 0.0).then_some(rpm)
+    }
+
+    /// Forget the last lifting-line design: its blade and all that is reported
+    /// about it.
+    fn clear_lift_line_design(&mut self) {
+        self.blade_elements.clear();
+        self.prev_win = None;
+        self.unverified = false;
+        self.simulated_thrust_share = None;
+        self.stalled_stations = None;
     }
 
     /// The maximum CL/CD at speed `v` and the angle of attack (rad) that
@@ -1474,8 +1493,8 @@ impl Prop {
         // branch *won* the competition (low Q at the matched T) — the
         // torque cliff between consecutive matches.  At a torque target a
         // brake wastes torque budget, but only if it is never adopted here.
-        // An unconverged solve is not a state of the blade at all: its torque
-        // may still bracket the target, but it is never adopted.
+        // A solve that did not close is not a state of the blade at all: its
+        // torque may still bracket the target, but it is never adopted.
         let defect = |r: &lift_line::LiftLineResult| state_defect(r, rr, u_0, omega);
 
         // Find the offset at which the blade absorbs the target torque within
@@ -1925,8 +1944,12 @@ impl Prop {
         let mut win = match outcomes.into_iter().reduce(|a, b| if better(&b, &a) { b } else { a }) {
             Some(w) => w,
             // No candidate produced a usable design (every pass failed to
-            // match the torque target); nothing to report or export.
-            None => return (0.0, 0.0, 1.0),
+            // match the torque target); nothing to report or export, and an
+            // earlier design's blade must not pass for this one's.
+            None => {
+                self.clear_lift_line_design();
+                return (0.0, 0.0, 1.0);
+            }
         };
 
         // --- Section thickness and camber, around the winner --------------
@@ -2120,7 +2143,7 @@ impl Prop {
                 // Expand a bracket around the pass's da until the torque
                 // straddles the target, then bisect.  Unusable samples are not
                 // adopted but still bracket.
-                let mut best: Option<(f64, f64)> = None; // (err, da)
+                let mut best = None;
                 let (mut lo, mut hi) = (da, da);
                 let (mut q_lo, mut q_hi) = (res.torque, res.torque);
                 // A failed sample marks its end unusable (INF); the expansion
@@ -2160,22 +2183,10 @@ impl Prop {
                     && q_hi.is_finite()
                     && (q_lo - q_target) * (q_hi - q_target) <= 0.0
                 {
-                    let (mut l, mut h) = (lo, hi);
-                    for _ in 0..12 {
-                        let mid = 0.5 * (l + h);
-                        let (r2, _a2, ok) = sample(mid, elems);
-                        if ok {
-                            let e2 = (r2.torque - q_target).abs() / target;
-                            if best.is_none_or(|(be, _)| e2 < be) {
-                                best = Some((e2, mid));
-                            }
-                            if r2.torque <= q_target {
-                                l = mid;
-                            } else {
-                                h = mid;
-                            }
-                        }
-                    }
+                    best = bisect_torque(q_target, lo, hi, |sda| {
+                        let (r2, _a2, ok) = sample(sda, elems);
+                        (r2.torque, ok)
+                    });
                 }
                 if let Some((e2, da2)) = best {
                     if e2 < err {
@@ -2308,6 +2319,8 @@ impl Prop {
         };
         let trimmed = trim_pitch(q_trim, &mut analyse);
         self.unverified = trimmed.is_none();
+        // At the undisturbed speed: the induced velocity can put a station near
+        // a Reynolds bucket's edge in the next one.
         self.simulated_thrust_share = trimmed.as_ref().map(|(_, r)| {
             let total: f64 = r.d_thrust.iter().map(|dt| dt.abs()).sum();
             let own: f64 = (0..m)
@@ -2398,6 +2411,34 @@ impl Prop {
 /// the reported operating point is the optimizer's, before the twist was
 /// smoothed.
 const UNVERIFIED_NOTE: &str = "the exported blade has no converged attached-flow solution at the design point, so the reported thrust and torque are the optimizer's estimate";
+
+/// Find the offset between `lo` and `hi`, whose torques lie on either side of
+/// `q_target`, at which the blade absorbs it.  `sample(da)` returns the torque
+/// and whether the state is usable; an unusable one narrows the bracket but is
+/// not adopted.  Returns the usable state closest to the target, as (relative
+/// torque error, offset).
+fn bisect_torque(
+    q_target: f64,
+    mut lo: f64,
+    mut hi: f64,
+    mut sample: impl FnMut(f64) -> (f64, bool),
+) -> Option<(f64, f64)> {
+    let mut best: Option<(f64, f64)> = None;
+    for _ in 0..12 {
+        let mid = 0.5 * (lo + hi);
+        let (q, usable) = sample(mid);
+        let err = (q - q_target).abs() / q_target.max(1.0e-9);
+        if usable && best.is_none_or(|(least, _)| err < least) {
+            best = Some((err, mid));
+        }
+        if q <= q_target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
 
 /// Largest collective pitch change [`trim_pitch`] makes (rad).
 const TRIM_MAX: f64 = 0.10;
@@ -2507,15 +2548,17 @@ const BRAKING_TOL: f64 = 0.02;
 
 /// How far a solved state is from being usable: 0 for a usable one, else a
 /// sum over the reasons it is rejected, each between 0 and 1 plus how badly
-/// it fails.  A usable state converged, absorbs torque, has no braking
-/// station ([`BRAKING_TOL`]), no circulation spike and attached flow.
+/// it fails.  A usable state closed, absorbs torque, has no braking station,
+/// no circulation spike and attached flow.  Only a braking station can fail to
+/// balance its annulus momentum once closed, so all but the slightest of those
+/// ([`BRAKING_TOL`]) are rejected too.
 fn state_defect(r: &lift_line::LiftLineResult, rr: &[f64], u_0: f64, omega: f64) -> f64 {
     if !r.torque.is_finite() || !r.gamma.iter().all(|g| g.is_finite()) {
         return 10.0;
     }
     let grade = |x: f64| if x.is_nan() { 1.0 } else { x.max(0.0) / (1.0 + x.max(0.0)) };
     let mut defect = 0.0;
-    if !r.converged {
+    if !r.closed {
         defect += 1.0 + grade(r.residual);
     }
     if r.torque <= 0.0 {
@@ -2676,7 +2719,7 @@ fn section_neighbours(camber: &[f64], floor: f64, thinnest: f64, free_camber: bo
     let (dt, dm) = SECTION_STEP;
     // On the polars' grid, so that equal sections are recognised as such.
     let bend = |d: f64| -> Vec<f64> {
-        let moved = |m: &f64| (100.0 * (m + d).min(SECTION_CAMBER_MAX).max(0.0)).round() / 100.0;
+        let moved = |m: &f64| (100.0 * (m + d).clamp(0.0, SECTION_CAMBER_MAX)).round() / 100.0;
         camber.iter().map(moved).collect()
     };
     let thick = |d: f64| (floor + d).clamp(thinnest, SECTION_THICKEST.max(thinnest));
@@ -2779,6 +2822,7 @@ impl PassSeed {
 /// measured operating point and the per-station geometry.  Plain data so the
 /// passes can run on worker threads; the caller rebuilds the winning blade
 /// elements from it.
+#[derive(Clone)]
 struct PassOutcome {
     f: f64,
     /// Whether the design meets the torque target.
@@ -2881,6 +2925,7 @@ mod tests {
             torque: 0.04,
             thrust: 1.0,
             converged: true,
+            closed: true,
             ..Default::default()
         };
         // Regression: a root station at -0.3% of the peak circulation made
@@ -2905,8 +2950,8 @@ mod tests {
             (bad(&|r| r.gamma[5] = 0.5), bad(&|r| r.gamma[5] = 2.0)),
             (bad(&|r| r.u_i[9] = 150.0), bad(&|r| r.u_i[9] = 900.0)),
             (
-                bad(&|r| (r.converged, r.residual) = (false, 0.01)),
-                bad(&|r| (r.converged, r.residual) = (false, 0.8)),
+                bad(&|r| (r.closed, r.residual) = (false, 0.01)),
+                bad(&|r| (r.closed, r.residual) = (false, 0.8)),
             ),
         ];
         for (k, (mild, severe)) in pairs.iter().enumerate() {
@@ -3087,6 +3132,60 @@ mod tests {
         assert_eq!(p.mech_tip_deflection, Some(w));
         assert!(w <= p.param.deflection_fraction * p.param.radius, "{w} {:?}", res.warning);
         assert!(p.blade_elements.iter().all(|be| be.foil.borrow().thickness() <= 1.0));
+    }
+
+    #[test]
+    fn a_failed_design_leaves_nothing_of_the_one_before() {
+        // Regression: the blade and the diagnostics of an earlier design
+        // stayed in place beside a reported 0 N and 0 Nm.
+        let mut p = test_prop();
+        p.param.lifting_line = true;
+        p.param.hub_depth = 0.003;
+        p.radial_steps = 10;
+        p.set_plate_mode(true);
+        let good = p.design_for_torque(12000.0, 0.02, None);
+        assert!(good.torque > 0.0 && !p.blade_elements.is_empty());
+        let twists = |p: &Prop| -> Vec<f64> { p.blade_elements.iter().map(|be| be.get_twist()).collect() };
+        let (twist, stalled, share) = (twists(&p), p.stalled_stations, p.simulated_thrust_share);
+        assert!(stalled.is_some() && share.is_some());
+
+        // No blade has a usable state at a speed that is not a number.
+        let fail = |p: &mut Prop| p.design_for_torque(f64::NAN, 0.02, None);
+
+        // A failed mechanical re-design puts all of the first one back.
+        let res = p.redesign_mechanical(good, |p| {
+            let res = fail(p);
+            assert_eq!((res.torque, res.thrust), (0.0, 0.0));
+            assert!(p.blade_elements.is_empty() && p.prev_win.is_none());
+            res
+        });
+        assert!(res.torque > 0.0 && p.prev_win.is_some());
+        assert_eq!(twists(&p), twist);
+        assert_eq!((p.stalled_stations, p.simulated_thrust_share), (stalled, share));
+
+        let res = fail(&mut p);
+        assert!(res.warning.is_some() && res.total_stations == 0);
+        assert!(p.blade_elements.is_empty() && p.prev_win.is_none());
+        assert_eq!((p.stalled_stations, p.simulated_thrust_share, p.unverified), (None, None, false));
+        // There is no blade to settle the motor on.
+        let motor = p.param.electric_motor().unwrap();
+        assert!(p.settling_rpm(&motor, p.param.motor_volts).is_none());
+    }
+
+    #[test]
+    fn bisection_gets_past_unusable_states() {
+        // Regression: an unusable midpoint moved neither end, so the same one
+        // was solved twelve times and nothing was found.
+        let torque = |da: f64| 1.0 + 4.0 * (da - 0.013);
+        let (err, da) = bisect_torque(1.0, 0.0, 0.08, |da| {
+            (torque(da), !(0.03..0.05).contains(&da))
+        })
+        .unwrap();
+        assert!(err < 2.0e-4 && (da - 0.013).abs() < 1.0e-4, "{err} at {da}");
+        // With the target inside the band, the closest usable state counts.
+        let (_, da) = bisect_torque(1.0, 0.0, 0.08, |da| (torque(da), da < 0.011)).unwrap();
+        assert!((0.005..0.011).contains(&da), "{da}");
+        assert!(bisect_torque(1.0, 0.0, 0.08, |da| (torque(da), false)).is_none());
     }
 
     #[test]

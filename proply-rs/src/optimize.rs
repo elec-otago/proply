@@ -171,7 +171,8 @@ pub fn min_func2<S: FoilSim>(
     lsq(cl, cd, fs.chord(), dv, a_prime, theta, omega, r, dr, u_0, b)
 }
 
-/// `optimize.min_all`: the objective over (theta, dv, a_prime, chord).
+/// `optimize.min_all`: the objective over (theta, dv, a_prime, chord).  The air
+/// density cancels: only the ratio of thrust to torque enters.
 #[allow(clippy::too_many_arguments)]
 pub fn min_all<S: FoilSim>(
     x: &[f64],
@@ -197,23 +198,24 @@ pub fn min_all<S: FoilSim>(
     err + 50.0 / eff
 }
 
-/// Element thrust: `optimize.dT`.
+/// Element thrust at sea level: `optimize.dT`.
 pub fn d_t(dv: f64, r: f64, dr: f64, u_0: f64) -> f64 {
     let u = u_0 + dv;
     2.0 * std::f64::consts::PI * dr * dv * RHO * u * (dr + 2.0 * r)
 }
 
-/// Element torque: `optimize.dM`.
+/// Element torque at sea level: `optimize.dM`.
 pub fn d_m(dv: f64, a_prime: f64, r: f64, dr: f64, omega: f64, u_0: f64) -> f64 {
     let u = u_0 + dv;
     2.0 * std::f64::consts::PI * a_prime * dr * omega * r.powi(2) * RHO * u * (dr + 2.0 * r)
 }
 
-/// Induced velocity for a target thrust: `optimize.dv_from_thrust`.
-pub fn dv_from_thrust(t: f64, r: f64, u_0: f64) -> f64 {
+/// Induced velocity for a target thrust in air of density `rho`:
+/// `optimize.dv_from_thrust`.
+pub fn dv_from_thrust(t: f64, r: f64, u_0: f64, rho: f64) -> f64 {
     -u_0 / 2.0
-        + (std::f64::consts::PI * r.powi(2) * RHO.powi(2) * u_0.powi(2) + 2.0 * t * RHO).sqrt()
-            / (2.0 * (std::f64::consts::PI).sqrt() * r * RHO)
+        + (std::f64::consts::PI * r.powi(2) * rho.powi(2) * u_0.powi(2) + 2.0 * t * rho).sqrt()
+            / (2.0 * (std::f64::consts::PI).sqrt() * r * rho)
 }
 
 /// Buhl (2005) thrust-coefficient relation — NREL/TP-500-36834, Eqs. 1 and
@@ -580,21 +582,11 @@ pub fn bem_iterate<S: FoilSim>(
     let omega = rpm2omega(rpm);
     let x0 = vec![dv_goal, 0.01];
     let bounds = [Some((0.0, 3.0 * dv_goal)), Some((0.0, 0.3))];
-    let nm = NelderMead::default();
-    let (x, fun) = nm.minimize(
+    let (x, fun) = NelderMead::default().minimize(
         |x| min_func2(x, fs, theta, omega, r, dr, u_0, b),
         &x0,
         &bounds,
     );
-    if fun > 0.1 {
-        // Mirror the Python COBYLA retry.
-        let (x2, fun2) = nm.minimize(
-            |x| min_func2(x, fs, theta, omega, r, dr, u_0, b),
-            &x0,
-            &bounds,
-        );
-        return (x2[0], x2[1], fun2);
-    }
     (x[0], x[1], fun)
 }
 
@@ -682,10 +674,16 @@ mod tests {
         );
         // golden: dv_from_thrust(0.3, 0.05, 1.0) = 3.4800
         assert!(
-            (dv_from_thrust(0.3, 0.05, 1.0) - 3.480036).abs() < 1e-4,
+            (dv_from_thrust(0.3, 0.05, 1.0, RHO) - 3.480036).abs() < 1e-4,
             "dv {}",
-            dv_from_thrust(0.3, 0.05, 1.0)
+            dv_from_thrust(0.3, 0.05, 1.0, RHO)
         );
+        // T = 2 rho A (u_0 + dv) dv at any density.
+        for rho in [RHO, 0.7] {
+            let dv = dv_from_thrust(0.3, 0.05, 1.0, rho);
+            let t = 2.0 * rho * std::f64::consts::PI * 0.05 * 0.05 * (1.0 + dv) * dv;
+            assert!((t - 0.3).abs() < 1e-12, "rho {rho}: T {t}");
+        }
     }
 
     #[test]

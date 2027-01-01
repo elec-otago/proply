@@ -67,7 +67,10 @@ annulus gives the air (`each_annulus_balances_momentum`).  `F` divides both, as
 is usual in blade-element theory.
 
 A braking station has `Γ < 0`.  Below `−u_0²/4` the axial equation has no
-solution, and the station gets the strongest slowing down there is, `−u_0/2`.
+solution: momentum theory ends at `u_i = −u_0/2`, where the wake comes to rest far
+downstream.  A station that brakes harder is held there.  It does not balance its
+momentum, so the blade is then `closed` but not `converged`: good for bracketing a
+solution (`settling_rpm`), not for reporting.
 
 ## 3. The solution at a station
 
@@ -195,7 +198,7 @@ All in `lift_line.rs::tests` (plate-polar blades, `cl = 2πα`,
 | `tip_loss_is_prandtls` | the factor itself |
 | `elements_fill_the_span` | element widths add up to the span |
 | `cruise_blades_see_no_upwash` | no reversed induced flow, and an inflow angle that falls from hub to tip |
-| `windmilling_and_idle_stations_are_solved` | braking and zero-lift stations |
+| `windmilling_and_idle_stations_are_solved` | braking and zero-lift stations; one that brakes too hard for momentum theory is not `converged` |
 | `hub_loss_tapers_root_circulation` | circulation vanishes at the root, smoothstep shape |
 | `forces_match_blade_element_projection` | element dT/dQ equal the blade-element projection |
 | `thrust_survives_the_hover_limit` | the projection does not collapse at `u_0 → 0` |

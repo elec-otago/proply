@@ -743,6 +743,15 @@ impl FoilLike for Cst {
         let mut s = self.clone();
         s.base = Foil::new(1.0, t);
         s.set_trailing_edge(polar_grid_gap(self.base.trailing_edge, t));
+        // The shape exactly as the hash names it.
+        let p = &mut s.params;
+        for w in p.upper_weights.iter_mut().chain(p.lower_weights.iter_mut()).chain([
+            &mut p.leading_edge_weight,
+            &mut p.n1,
+            &mut p.n2,
+        ]) {
+            *w = (*w * 1.0e6).round() / 1.0e6;
+        }
         s
     }
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
@@ -998,6 +1007,11 @@ mod tests {
         );
         check(gap(Arad::new(0.02, 0.10), 0.00052), gap(Arad::new(0.01, 0.10), 0.00033));
         check(gap(Cst::default(0.02), 0.00052), gap(Cst::default(0.01), 0.00033));
+        // CST weights are hashed at 6 decimals.
+        let mut nudged = Cst::default(0.02);
+        nudged.params.upper_weights[2] += 1.0e-8;
+        nudged.params.leading_edge_weight += 1.0e-8;
+        check(Cst::default(0.02), nudged);
     }
 
     #[test]

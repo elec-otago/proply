@@ -101,12 +101,14 @@ struct Performance {
     /// Helical tip Mach number (forward speed included).
     tip_mach: f64,
     /// Where the motor at full voltage and the finished blade deliver the same
-    /// torque, for a blade that misses its design torque.
+    /// torque, for a blade that misses its design torque.  Lifting-line designs
+    /// only.
     #[serde(skip_serializing_if = "Option::is_none")]
     settling_rpm: Option<f64>,
     /// Percentage of the thrust computed from the sections' own simulated
     /// polars; the rest rests on polars filled in from other Reynolds
-    /// numbers, or on the flat plate.  Lifting-line designs only.
+    /// numbers, or on the flat plate.  The Reynolds numbers are those of the
+    /// undisturbed speed, without the induced one.  Lifting-line designs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     simulated_polars_percent: Option<f64>,
     /// Stations outboard of 0.3 R that run past maximum lift at the design

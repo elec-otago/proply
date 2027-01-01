@@ -1,6 +1,7 @@
 // Analyse the UIUC DA4002/DA4022 propellers (SDA1075 section, measured twist)
 // with the lifting-line model, and export the polars it used.
 // usage: wake_check <dir with sda.txt and uiuc/> <polar cache> <polar csv> <cases.csv>
+// Fails when the mean power error, at rest or in forward flight, is over LIMIT.
 use proply_rs::{cache::PolarStore, foil::{FoilLike, NU_AIR}, lift_line::*, pchip::Pchip, simulator::*};
 use std::{cell::RefCell, rc::Rc, sync::{Arc, Mutex}};
 #[derive(Clone)]
@@ -35,6 +36,8 @@ impl FoilLike for Sda {
     fn reynolds(&self, v: f64) -> f64 { v * self.c / NU_AIR }
     fn mach(&self, v: f64) -> f64 { v / 343.0 }
 }
+/// Largest mean absolute power error at the measured thrust (%).
+const LIMIT: f64 = 5.0;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (d, sda) = (&a[1], Sda::load(&format!("{}/sda.txt", a[1])));
@@ -47,6 +50,7 @@ fn main() {
     std::fs::write(&a[3], csv).unwrap(); store.lock().unwrap().save();
     let rows = |f: &str| -> Vec<Vec<f64>> { std::fs::read_to_string(format!("{d}/uiuc/{f}.txt")).unwrap().lines().skip(1).map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect()).collect() };
     let rad = 0.1143;
+    let mut errors = [vec![], vec![]]; // at rest, in forward flight
     // Cases written by cruise.py: geometry, blades, rpm, J, CT, CP.
     for line in std::fs::read_to_string(&a[4]).unwrap().lines() {
         let p: Vec<&str> = line.split(',').collect();
@@ -69,6 +73,13 @@ fn main() {
         while hi < 6.0 && run(hi).0 < ct { lo = hi; hi += 1.0; }
         for _ in 0..10 { let m = 0.5 * (lo + hi); if run(m).0 < ct { lo = m } else { hi = m } }
         let r = run(hi);
-        println!("{geom} B{nb} J={j:.2}: power {:+.1}% trim {hi:+.1} {}", 100.0 * (r.1 / cp - 1.0), if r.2 && (r.0 / ct - 1.0).abs() < 0.01 { "" } else { "no solution" });
+        let (error, solved) = (100.0 * (r.1 / cp - 1.0), r.2 && (r.0 / ct - 1.0).abs() < 0.01);
+        println!("{geom} B{nb} J={j:.2}: power {error:+.1}% trim {hi:+.1} {}", if solved { "" } else { "no solution" });
+        if solved { errors[usize::from(j > 0.0)].push(error.abs()); }
     }
+    let mean = |e: &[f64]| e.iter().sum::<f64>() / e.len() as f64;
+    let [rest, flight] = [mean(&errors[0]), mean(&errors[1])];
+    println!("mean power error: {rest:.1}% at rest ({} cases), {flight:.1}% in forward flight ({})", errors[0].len(), errors[1].len());
+    // (Also fails when there are no cases, and the mean is not a number.)
+    if !(rest <= LIMIT && flight <= LIMIT) { eprintln!("over {LIMIT}%"); std::process::exit(1); }
 }

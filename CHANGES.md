@@ -1,4 +1,31 @@
 # CHANGES
+## 2027-01-02 — Fixes from the review of the thrust-design branch
+
+No gallery design changes.
+
+### proply-rs
+
+- **Stations that brake too hard no longer count as solved.**  Momentum theory ends at
+  `u_i = -u_0/2`; a station held there made the blade `converged` although its loads do
+  not balance.  Such a blade is now only `closed`, which still brackets the settling speed.
+- **A failed design leaves no old blade behind.**  It reported 0 N and 0 Nm beside the
+  blade and diagnostics of the design before.  A failed mechanical re-design puts the
+  earlier design's diagnostics back along with its blade.  With no blade at all, the
+  settling speed is left out instead of stopping the program.
+- **A good polar in the store is used even if `foil_cache.json.bad.json` lists it.**
+- Matching the exported blade's torque gets past offsets with no usable state.
+- BEM designs aim for the induced velocity of the air at their altitude.
+- No polars are simulated for speeds above Mach 0.97, where none are used, and a BEM
+  station that fails is not solved twice with the same result.
+- CST sections are simulated with exactly the weights their cache key names.
+- New checks: the committed gallery meets its torques within 0.1%, and
+  `experiments/helical-wake/wake_check.rs` fails when the mean power error is over 5%.
+
+### rust-foil
+
+- Repeated outline points are all dropped.  Three equal points, or a doubled end, stopped
+  the program.
+
 ## 2027-01-02 — The design picks section thickness and camber for thrust
 
 ### proply-rs

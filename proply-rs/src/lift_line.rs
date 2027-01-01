@@ -92,12 +92,16 @@ pub struct LiftLineResult {
     pub d_torque: Vec<f64>, // element torque (N m)
     pub thrust: f64,
     pub torque: f64,
-    /// Whether this is a solution at all: every station closed, with no more
-    /// swirl than momentum theory allows ([`SWIRL_MAX`]).  When false the
-    /// numbers only say how overloaded the blade is, and must not be reported
-    /// as its performance.
+    /// Whether this is a solution: every station closed ([`Self::closed`]) and
+    /// balances its annulus momentum.  When false the numbers must not be
+    /// reported as the blade's performance.
     pub converged: bool,
-    /// How far the worst station is from a solution (0 when converged).
+    /// Whether every station closed, with no more swirl than momentum theory
+    /// allows ([`SWIRL_MAX`]).  Unlike [`Self::converged`] this allows stations
+    /// that brake harder than annulus momentum can ([`axial_induction`]): the
+    /// sign of their load is right, so such a state can bracket a solution.
+    pub closed: bool,
+    /// How far the worst station is from closing (0 when closed).
     pub residual: f64,
 }
 
@@ -148,9 +152,9 @@ pub fn hub_zone_radius(r_in: f64, r_out: f64) -> f64 {
 
 /// The highest speed the polars are looked up at for the station at `r`: the
 /// section speed when the induced axial velocity sits at the attached-flow
-/// limit ([`UI_RATIO_MAX`]).  Newton trial steps and over-loaded candidates
-/// go far past it (25x the blade speed at the root), and looking those up
-/// simulated polars at Reynolds numbers no accepted blade reaches.  Only the
+/// limit ([`UI_RATIO_MAX`]).  Trial inflow angles and over-loaded candidates
+/// go far past it, and looking those up would simulate polars at Reynolds
+/// numbers no accepted blade reaches.  Only the
 /// polar lookup is limited, not the flow solution.  The hub zone, which has
 /// no attached-flow limit, uses the value at its outer edge.
 fn polar_speed_limit(r: f64, r_in: f64, r_out: f64, u_0: f64, omega: f64) -> f64 {
@@ -184,6 +188,9 @@ pub fn annuli(r: &[f64], n_blades: usize) -> Annuli {
     }
 }
 
+/// Axial velocity, over the blade speed, within which a station is solved.
+const CLOSED: f64 = 1.0e-6;
+
 /// The flow at one station.
 #[derive(Clone, Copy)]
 struct Flow {
@@ -194,15 +201,22 @@ struct Flow {
     /// Relative speed (m/s).
     vv: f64,
     gamma: f64,
-    /// How far this is from a solution; 0 for a solution.
+    /// How far this is from closing; 0 when it closes.
     excess: f64,
+    /// The station brakes harder than annulus momentum can: see
+    /// [`axial_induction`].
+    over_braked: bool,
 }
 
-/// Axial induced velocity from `u_i (u_0 + u_i) = q`.  A station that brakes
-/// harder than `-u_0^2/4` has no solution in momentum theory; it gets the
-/// strongest slowing down there is.
-fn axial_induction(u_0: f64, q: f64) -> f64 {
-    -0.5 * u_0 + (0.25 * u_0 * u_0 + q).max(0.0).sqrt()
+/// Axial induced velocity from `u_i (u_0 + u_i) = q`, and the speed (m/s) by
+/// which that misses a solution.  The left side is lowest, `-u_0^2/4`, at
+/// `u_i = -u_0/2`, where the wake comes to rest far downstream; momentum theory
+/// ends there.  A station that brakes harder is held at `-u_0/2` and does not
+/// balance its momentum.  (The flow through the disk itself would only stop at
+/// `u_i = -u_0`.)
+fn axial_induction(u_0: f64, q: f64) -> (f64, f64) {
+    let square = 0.25 * u_0 * u_0 + q;
+    (-0.5 * u_0 + square.max(0.0).sqrt(), (-square).max(0.0).sqrt())
 }
 
 /// One station, as a function of its inflow angle.
@@ -248,9 +262,10 @@ impl<F: FoilLike> StationProblem<'_, F> {
         }
         let gamma = half * vv;
         let v_i = k * gamma;
-        let u_i = axial_induction(self.u_0, v_i * vv * phi.cos());
+        let (u_i, missing) = axial_induction(self.u_0, v_i * vv * phi.cos());
+        let over_braked = missing > CLOSED * self.speed;
         let excess = (vv * phi.sin() - self.u_0 - u_i) / self.speed;
-        (Flow { u_i, v_i, phi, alpha, vv, gamma, excess: 0.0 }, excess)
+        (Flow { u_i, v_i, phi, alpha, vv, gamma, excess: 0.0, over_braked }, excess)
     }
 
     /// Solve for the inflow angle.  A lifting station turns the inflow up
@@ -289,7 +304,7 @@ impl<F: FoilLike> StationProblem<'_, F> {
                 let phi = brent(f, a, b, 1.0e-11, 1.0e-13, 80).0;
                 let (mut flow, left) = self.at(phi);
                 // A jump of the polar can change the sign without a zero.
-                if left.abs() > 1.0e-6 {
+                if left.abs() > CLOSED {
                     flow.excess = left.abs();
                 }
                 flow
@@ -297,7 +312,7 @@ impl<F: FoilLike> StationProblem<'_, F> {
             // Loaded beyond anything the annulus can carry.
             _ => {
                 let (mut flow, left) = self.at(TOP);
-                flow.excess = left.abs().max(1.0e-6);
+                flow.excess = left.abs().max(CLOSED);
                 flow
             }
         }
@@ -363,7 +378,7 @@ fn solve_flow<F: FoilLike>(
     let m = stations.len();
     let (r_in, r_out) = (stations[0].r, stations[m - 1].r);
     let nb = annuli.n_blades as f64;
-    let mut res = LiftLineResult { converged: true, ..Default::default() };
+    let mut res = LiftLineResult { converged: true, closed: true, ..Default::default() };
     for (i, s) in stations.iter().enumerate() {
         let problem = StationProblem {
             fs: fs[i],
@@ -382,9 +397,10 @@ fn solve_flow<F: FoilLike>(
         let mean_swirl = problem.swirl * flow.gamma / problem.speed;
         let excess = flow.excess.max(mean_swirl - SWIRL_MAX);
         if excess > 0.0 {
-            res.converged = false;
+            res.closed = false;
             res.residual = res.residual.max(excess);
         }
+        res.converged &= excess <= 0.0 && !flow.over_braked;
         // --- Kutta-Joukowski + profile drag forces ---
         // Lift is perpendicular to the relative velocity V = (u, v), so its
         // axial (thrust) component goes with `v` and its tangential (torque)
@@ -458,7 +474,7 @@ mod tests {
 
     #[test]
     fn polar_lookups_stay_within_the_attached_flow_speed() {
-        // Regression: rejected Newton steps looked polars up at Mach 0.95 on
+        // Regression: rejected trial states looked polars up at Mach 0.95 on
         // blades whose tips turn at Mach 0.4, which simulated hundreds of
         // polars nothing used.
         let (omega, r_in, r_out) = (1166.0, 0.012, 0.114);
@@ -480,10 +496,8 @@ mod tests {
 
     #[test]
     fn hub_loss_tapers_root_circulation() {
-        // The bound circulation must vanish at the root (hub-loss factor):
-        // a full-strength root vortex ring just inside the first station
-        // otherwise dominates the innermost stations' inflow angles with a
-        // steep, near-singular phi.
+        // The bound circulation must vanish at the root, where the blade
+        // ends at the hub (hub-loss factor).
         let radii: Vec<f64> = (0..6).map(|i| 0.02 + 0.01 * i as f64).collect();
         let (stations, sims) = plate_setup(&radii, 0.010, 0.10);
         let fs_refs: Vec<&FoilSimulator<crate::foil::Naca4>> = sims.iter().collect();
@@ -511,7 +525,7 @@ mod tests {
 
     #[test]
     fn cruise_blades_see_no_upwash() {
-        // Regression: the rotor-plane ring reversed the induced flow at the
+        // Regression: an earlier wake model reversed the induced flow at the
         // root of cruise blades (-31 m/s at 45 m/s airspeed on rotax_912_uls),
         // and the twist rippled by 38 deg with it.
         let (r_in, r_out, m) = (0.1, 0.6, 36);
@@ -754,7 +768,7 @@ mod tests {
                 let thrust = lift(&|i| omega * radii[i] - res.v_i[i]);
                 let power = omega * lift(&|i| (u_0 + res.u_i[i]) * radii[i]);
                 let area = PI * (radii[39].powi(2) - radii[0].powi(2));
-                let u_i = axial_induction(u_0, thrust / (2.0 * RHO * area));
+                let (u_i, _) = axial_induction(u_0, thrust / (2.0 * RHO * area));
                 let ratio = thrust * (u_0 + u_i) / power;
                 assert!((0.6..1.0).contains(&ratio), "B = {n_blades}, u_0 = {u_0}: {ratio}");
             }
@@ -792,11 +806,19 @@ mod tests {
             let idle = solve_annuli(&stations, omega, u_0, &fs_refs, &rings);
             assert!(idle.converged && idle.u_i.iter().all(|u| u.abs() < 1.0e-9));
         }
-        for s in &mut stations {
-            s.alpha = f64::atan2(8.0, omega * s.r) - 0.05;
-        }
-        let brake = analyse_annuli(&stations, omega, 8.0, &fs_refs, &rings);
-        assert!(brake.converged && brake.thrust < 0.0);
-        assert!(brake.u_i.iter().all(|&u| (-4.0..=1.0e-9).contains(&u)), "{:?}", brake.u_i);
+        let mut brake = |below: f64| {
+            for s in &mut stations {
+                s.alpha = f64::atan2(8.0, omega * s.r) - below;
+            }
+            analyse_annuli(&stations, omega, 8.0, &fs_refs, &rings)
+        };
+        let mild = brake(0.02);
+        assert!(mild.converged && mild.closed && mild.thrust < 0.0);
+        assert!(mild.u_i.iter().all(|&u| (-4.0..=1.0e-9).contains(&u)), "{:?}", mild.u_i);
+        // Regression: stations held at the end of momentum theory counted as
+        // solved, although their loads do not balance the annulus momentum.
+        let hard = brake(0.3);
+        assert!(hard.closed && !hard.converged && hard.thrust < mild.thrust);
+        assert!(hard.u_i.contains(&-4.0), "{:?}", hard.u_i);
     }
 }

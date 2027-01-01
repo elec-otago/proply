@@ -61,3 +61,26 @@ fn a_doubled_leading_edge_point_does_not_change_the_flow() {
         assert!((doubled - single).abs() < 0.02, "m={m} t={t}: {doubled} vs {single}");
     }
 }
+
+#[test]
+fn repeated_points_are_all_stripped() {
+    // Regression: of three equal points two stayed, and a doubled end point
+    // stopped the spline.
+    let (x, y) = outline(0.02, 0.12, 70, false);
+    let solve = |x: &[f64], y: &[f64]| {
+        let mut xf = XFoil::new();
+        xf.set_show_output(false);
+        xf.set_airfoil(x, y);
+        xf.a(2.0).0
+    };
+    let want = solve(&x, &y);
+    for (at, copies) in [(69, 2), (69, 3), (0, 1), (0, 2), (x.len() - 1, 1), (x.len() - 1, 2)] {
+        let (mut x, mut y) = (x.clone(), y.clone());
+        for _ in 0..copies {
+            x.insert(at, x[at]);
+            y.insert(at, y[at]);
+        }
+        let got = solve(&x, &y);
+        assert!((got - want).abs() < 1.0e-9, "{copies} copies of point {at}: {got} vs {want}");
+    }
+}

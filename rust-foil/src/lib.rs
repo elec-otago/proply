@@ -98,12 +98,19 @@ impl XFoil {
             state::IBX
         );
 
-        let n_in = x.len();
         let xf = &mut self.state;
 
-        xf.xb[..n_in].copy_from_slice(&x[..n_in]);
-        xf.yb[..n_in].copy_from_slice(&y[..n_in]);
-        xf.nb = n_in;
+        // Repeated points are dropped: the splines split the outline at a
+        // doubled one and cannot handle more copies, or a doubled end.
+        xf.nb = 0;
+        for i in 0..x.len() {
+            if i > 0 && x[i] == x[i - 1] && y[i] == y[i - 1] {
+                continue;
+            }
+            xf.xb[xf.nb] = x[i];
+            xf.yb[xf.nb] = y[i];
+            xf.nb += 1;
+        }
 
         // calculate airfoil area assuming counterclockwise ordering
         let mut area = 0.0;
