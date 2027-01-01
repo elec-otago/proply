@@ -1,4 +1,44 @@
 # CHANGES
+## 2027-01-01 — Polars that failed are simulated; the rest are filled in
+
+Proposal 4 of [PROPOSALS.md](PROPOSALS.md).  98.5% of 408 polars up to 16%
+thick, between Re 50k and 2 million, are now usable.
+
+### rust-foil
+
+- **Outlines with a doubled leading-edge point work.**  The spline crossed the
+  double point and gave NaN, so no section with 4% camber and 13% thickness or
+  more had a polar.
+- **The last trailing-edge point is kept.**  It was dropped from every section
+  (about 1% on lift).
+
+### proply-rs
+
+- **The trailing edge closes without a kink**: both surfaces taper to the
+  common end point.
+- **Sweeps run outwards from zero lift**, restart the boundary layer after a
+  failed point and stop after six failures in a row.  They started in deep
+  negative stall.  Sections that fail on 42 points per side are tried on 70
+  and 55.
+- **The drag floor follows laminar friction** (`cd_floor`) and drops single
+  points.  The fixed 0.004 rejected good thin sections above Re 1 million and
+  let false solutions through at Re 100k.
+- **Polars that still fail are filled in** from the same section at nearby
+  Reynolds numbers, up to 16% thick.  The YAML reports the share of the thrust
+  that rests on simulated polars (`simulated_polars_percent`): 59% for
+  rotax_912_uls, 71% for flywoo, 85-100% for the others.
+- **Sections 45% thick or more are not simulated** (the limit was 70%): none of
+  1140 gave a usable polar.
+- **A root station may lift slightly the wrong way**, up to 2% of the peak
+  circulation.  Any negative value used to rule the whole blade out.
+- At the design torque, ntm_propdrive_42_48_650kv gains 6.8%, silly_plane 4.1%
+  and dji_phantom3 3.7%; the others that meet their torque stay within 0.5%.
+- turnigy_CA_120 now warns that it absorbs 86% of its torque, with its chord at
+  the cap and its sections at maximum lift.  The earlier blade met the torque
+  with flat-plate drag.  rotax_912_uls absorbs 79%.
+- Old cache entries are ignored (`POLAR_VERSION` 3), so the first run of each
+  prop simulates its polars again and takes much longer.
+
 ## 2027-01-01 — The optimiser ranks designs by thrust at a tightly matched torque
 
 ### proply-rs

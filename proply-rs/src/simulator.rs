@@ -418,9 +418,10 @@ pub struct FoilSimulator<F: FoilLike> {
     plate_mode: bool,
 }
 
-/// Sections this thick (fraction of chord) are not simulated: none of the 387
-/// sweeps the gallery ran at or above it converged to a usable polar.
-const UNSIMULATED_THICKNESS: f64 = 0.70 - 1.0e-9;
+/// Sections this thick (fraction of chord) are not simulated: none of the
+/// 1140 polars the gallery asked for at or above it was usable, against 99%
+/// of those below 40%.
+const UNSIMULATED_THICKNESS: f64 = 0.45 - 1.0e-9;
 
 /// Keyed cache of interpolated polars.  The cache belongs to one [`FoilSimulator`],
 /// whose foil shape changes in thickness only (with its chord: to hold the
@@ -1435,7 +1436,7 @@ mod tests {
     }
 
     /// Share of the sections up to 16% thick that get a usable polar between
-    /// Re 50k and 2 million.  Takes about a quarter of an hour in release
+    /// Re 50k and 2 million.  Takes about six minutes in release
     /// mode on 8 cores:
     /// `cargo test --release -p proply-rs --lib -- --ignored --nocapture polar_coverage`
     #[test]

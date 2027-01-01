@@ -2507,10 +2507,15 @@ fn induction_excess(u_i: &[f64], rr: &[f64], u_0: f64, omega: f64) -> f64 {
         .fold(0.0, f64::max)
 }
 
+/// Negative circulation allowed at a station, as a share of the peak.  A root
+/// station may lift slightly the wrong way on a good blade, and its loss is in
+/// the thrust and torque; really braking blades are past 10%.
+const BRAKING_TOL: f64 = 0.02;
+
 /// How far a solved state is from being usable: 0 for a usable one, else a
 /// sum over the reasons it is rejected, each between 0 and 1 plus how badly
 /// it fails.  A usable state converged, absorbs torque, has no braking
-/// station, no circulation spike and attached flow.
+/// station ([`BRAKING_TOL`]), no circulation spike and attached flow.
 fn state_defect(r: &lift_line::LiftLineResult, rr: &[f64], u_0: f64, omega: f64) -> f64 {
     if !r.torque.is_finite() || !r.gamma.iter().all(|g| g.is_finite()) {
         return 10.0;
@@ -2524,8 +2529,8 @@ fn state_defect(r: &lift_line::LiftLineResult, rr: &[f64], u_0: f64, omega: f64)
         defect += 1.0;
     }
     let lowest = r.gamma.iter().copied().fold(0.0, f64::min);
-    if lowest < -1.0e-9 {
-        let peak = r.gamma.iter().fold(0.0f64, |a, g| a.max(g.abs()));
+    let peak = r.gamma.iter().fold(0.0f64, |a, g| a.max(g.abs()));
+    if -lowest > BRAKING_TOL * peak {
         defect += grade(-lowest / peak);
     }
     for excess in [circulation_spike(&r.gamma), induction_excess(&r.u_i, rr, u_0, omega)] {
@@ -2825,6 +2830,16 @@ mod tests {
             converged: true,
             ..Default::default()
         };
+        // Regression: a root station at -0.3% of the peak circulation made
+        // every 4%-camber blade of dys_2814_910kv unusable.
+        let peak = good.gamma.iter().copied().fold(0.0, f64::max);
+        let root = |share: f64| {
+            let mut r = good.clone();
+            r.gamma[0] = -share * peak;
+            state_defect(&r, &rr, u_0, omega)
+        };
+        assert_eq!(root(0.003), 0.0);
+        assert!(root(0.1) > 0.0);
         assert_eq!(state_defect(&good, &rr, u_0, omega), 0.0);
         let bad = |change: &dyn Fn(&mut lift_line::LiftLineResult)| {
             let mut r = good.clone();
