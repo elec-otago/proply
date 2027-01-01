@@ -27,7 +27,7 @@
 
 use std::sync::OnceLock;
 
-use crate::foil::{max, min, polar_grid_thickness, rotate, Foil, FoilLike};
+use crate::foil::{max, min, polar_grid_gap, polar_grid_thickness, rotate, Foil, FoilLike};
 use crate::pchip::Pchip;
 use crate::polyfit::{polyfit, polyval};
 
@@ -190,12 +190,11 @@ impl Arad {
             .fold(f64::NEG_INFINITY, f64::max)
     }
 
-    /// Hash of the (unit-chord) shape: family tag and thickness, quantised
-    /// at 0.01 as in the Python (which also included the trailing edge; see
-    /// [`FoilLike::polar_section`]).  Chord-independent, so a chord scale
-    /// change reuses the same cached polar for the same Reynolds bucket.
+    /// Hash of the (unit-chord) shape: family tag, thickness quantised at
+    /// 0.01 and the trailing-edge gap (see [`FoilLike::polar_section`]).
     pub fn hash(&self) -> String {
-        format!("ARAD {:5.2}", polar_grid_thickness(self.base.thickness))
+        let t = polar_grid_thickness(self.base.thickness);
+        format!("ARAD {:5.2},{:5.2}", t, polar_grid_gap(self.base.trailing_edge, t))
     }
 
     /// Shape points scaled by the chord: (xl, yl, xu, yu), lower and upper,
@@ -252,6 +251,9 @@ impl FoilLike for Arad {
     fn thickness(&self) -> f64 {
         self.base.thickness
     }
+    fn trailing_edge(&self) -> f64 {
+        self.base.trailing_edge
+    }
     fn modify_chord(&mut self, c: f64) {
         let t = self.base.thickness;
         self.base.modify_chord(c);
@@ -266,7 +268,10 @@ impl FoilLike for Arad {
         Arad::hash(self)
     }
     fn polar_section(&self) -> Self {
-        Arad::new(1.0, polar_grid_thickness(self.base.thickness))
+        let t = polar_grid_thickness(self.base.thickness);
+        let mut s = Arad::new(1.0, t);
+        s.set_trailing_edge(polar_grid_gap(self.base.trailing_edge, t));
+        s
     }
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         Arad::get_shape_points(self, n)
@@ -474,8 +479,5 @@ mod tests {
         let b = Arad::new(0.020, 0.12);
         assert_eq!(a.hash(), b.hash(), "hash must not depend on chord");
         assert_ne!(Arad::new(0.01, 0.15).hash(), a.hash());
-        let mut c = Arad::new(0.01, 0.12);
-        c.set_trailing_edge(0.0005);
-        assert_eq!(c.hash(), a.hash(), "the TE gap is not part of the polar");
     }
 }

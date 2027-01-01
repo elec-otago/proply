@@ -27,6 +27,8 @@ is the operating state of the element:
   buckets, with an analytic fallback (flat plate plus the
   thickness drag of a separated section) for failed sweeps and below Re ≈ 10k.
   Transition uses Ncrit 9 throughout (see [RESEARCH.md](RESEARCH.md)).
+  Sections are simulated with their blunt trailing edge, its share of the
+  chord rounded to a coarse grid (0, 1, 2, 3, 4, 6, 8, 12, 16, 20%).
   `plate_mode` replaces the polars with the analytic `cl = 2πα`, `cd = 1.28 |sin α|` (tests).
 
 ## 2. Geometry and the annulus

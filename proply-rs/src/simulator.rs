@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::air::Air;
 use crate::cache::{PolarStore, StoredPolar};
-use crate::foil::{polar_grid_thickness, FoilLike};
+use crate::foil::{polar_grid_gap, polar_grid_thickness, FoilLike};
 use crate::pchip::Pchip;
 
 const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
@@ -79,7 +79,8 @@ const N_CRIT: f64 = 9.0;
 /// closes without a kink, sweeps run outwards from zero on the outlines of
 /// [`POLAR_POINTS`], and points are dropped by [`cd_floor`].
 /// 4: [`N_CRIT`] is 9 below Re 100k too.
-const POLAR_VERSION: u32 = 4;
+/// 5: sections are simulated with their trailing-edge gap.
+const POLAR_VERSION: u32 = 5;
 
 /// The cache key of one simulated polar bucket (see [`POLAR_VERSION`]).
 fn bucket_cache_key(hash: &str, reynolds: f64) -> String {
@@ -430,10 +431,11 @@ pub struct FoilSimulator<F: FoilLike> {
 const UNSIMULATED_THICKNESS: f64 = 0.45 - 1.0e-9;
 
 /// Keyed cache of interpolated polars.  The cache belongs to one [`FoilSimulator`],
-/// whose foil shape changes in thickness only (with its chord: to hold the
-/// trailing edge, or its stiffness), so (Reynolds bucket, thickness on the
-/// polar grid) identifies the polar without hashing the foil on every lookup.
-type BucketCache = RefCell<HashMap<(u64, u64), Rc<BucketPolar>>>;
+/// whose foil changes shape only with its chord: in thickness (to hold the
+/// trailing edge, or its stiffness) and in the trailing-edge gap's share.  So
+/// (Reynolds bucket, thickness, gap), the last two on their polar grids,
+/// identifies the polar without hashing the foil on every lookup.
+type BucketCache = RefCell<HashMap<(u64, u64, u64), Rc<BucketPolar>>>;
 
 impl<F: FoilLike> FoilSimulator<F> {
     pub fn new(foil: Rc<RefCell<F>>, store: Arc<Mutex<PolarStore>>) -> Self {
@@ -556,11 +558,11 @@ impl<F: FoilLike> FoilSimulator<F> {
     /// polar, or one filled in where the sweep failed.
     fn bucket_polar(&self, reynolds: f64) -> Rc<BucketPolar> {
         let polar = self.simulated_polar(reynolds);
-        let thickness = polar_grid_thickness(self.foil.borrow().thickness());
+        let (thickness, gap) = self.polar_shape();
         if !matches!(*polar, BucketPolar::FlatPlate { .. }) || thickness > FILL_THICKNESS {
             return polar;
         }
-        let key = (reynolds.to_bits(), thickness.to_bits());
+        let key = (reynolds.to_bits(), thickness.to_bits(), gap.to_bits());
         if let Some(filled) = self.filled.borrow().get(&key) {
             return filled.clone();
         }
@@ -599,11 +601,19 @@ impl<F: FoilLike> FoilSimulator<F> {
         })
     }
 
+    /// The thickness and trailing-edge gap of the section's polars: what
+    /// changes of the shape while a design runs.
+    fn polar_shape(&self) -> (f64, f64) {
+        let foil = self.foil.borrow();
+        let t = polar_grid_thickness(foil.thickness());
+        (t, polar_grid_gap(foil.trailing_edge(), t))
+    }
+
     /// The memoized interpolant of a grid bucket's cached polar, simulated
     /// with rust-foil on first use; the flat plate where that fails.
     fn simulated_polar(&self, reynolds: f64) -> Rc<BucketPolar> {
-        let thickness = polar_grid_thickness(self.foil.borrow().thickness());
-        let key = (reynolds.to_bits(), thickness.to_bits());
+        let (thickness, gap) = self.polar_shape();
+        let key = (reynolds.to_bits(), thickness.to_bits(), gap.to_bits());
         let fallback = || BucketPolar::FlatPlate {
             cd0: section_drag(thickness, reynolds),
         };
@@ -887,20 +897,17 @@ const POLAR_POINTS: [usize; 3] = [42, 70, 55];
 ///
 /// rust-foil normalizes the input to unit chord itself (its `set_airfoil`
 /// default, matching canonical XFOIL), so the chord-scaled coordinates can
-/// be passed through as-is.  The trailing edge is closed: the proply TE gap
-/// (~0.25 mm) has negligible aerodynamic effect but destabilizes the
-/// low-Reynolds boundary-layer solve (rust-foil, like the XFOIL family,
-/// struggles to converge an open-TE boundary layer below Re ~ 2e5; the
-/// converged values there are non-physical).  The two surfaces also end at
-/// different x on a cambered section.  Both are taken to the midpoint of
-/// their ends by a shift that grows linearly along the chord: moving the end
-/// points alone left a kink there, which spoils the Kutta condition.  The
-/// design geometry keeps the gap.
+/// be passed through as-is.  The two surfaces end at different x on a
+/// cambered section, and short of the trailing edge, so their ends are moved
+/// above one another, as far apart as the section's trailing-edge gap (the
+/// same point without one).  The shift grows linearly along the chord: moving
+/// the end points alone left a kink there, which spoils the Kutta condition.
 fn prepare_airfoil_coords(foil: &impl FoilLike, n_points: usize) -> (Vec<f64>, Vec<f64>) {
     let (xl, yl, xu, yu) = foil.get_shape_points(n_points);
     let last = n_points - 1;
     let end = (0.5 * (xl[last] + xu[last]), 0.5 * (yl[last] + yu[last]));
-    let close = |x: &[f64], y: &[f64]| -> Vec<(f64, f64)> {
+    let half_gap = 0.5 * foil.trailing_edge() * foil.chord();
+    let to_end = |x: &[f64], y: &[f64], end: (f64, f64)| -> Vec<(f64, f64)> {
         let (dx, dy) = (end.0 - x[last], end.1 - y[last]);
         let mut side: Vec<(f64, f64)> = x
             .iter()
@@ -913,9 +920,9 @@ fn prepare_airfoil_coords(foil: &impl FoilLike, n_points: usize) -> (Vec<f64>, V
         side[last] = end; // exactly, not to rounding
         side
     };
-    let mut points = close(&xl, &yl);
+    let mut points = to_end(&xl, &yl, (end.0, end.1 - half_gap));
     points.reverse();
-    points.extend(close(&xu, &yu));
+    points.extend(to_end(&xu, &yu, (end.0, end.1 + half_gap)));
     points.dedup(); // both surfaces start at the leading edge
     points.into_iter().unzip()
 }
@@ -1421,20 +1428,21 @@ mod tests {
     }
 
     #[test]
-    fn airfoil_coords_close_the_trailing_edge() {
-        // Regression test for the polar-preparation fix: rust-foil needs a
-        // closed-TE airfoil or the low-Reynolds viscous solution breaks.
-        // (Normalization is rust-foil's own default now; the coordinates
-        // stay chord-scaled here.)
-        for camber in [0.0, 0.04] {
+    fn airfoil_coords_keep_the_trailing_edge_gap() {
+        // (Normalization is rust-foil's own default; the coordinates stay
+        // chord-scaled here.)
+        for (camber, gap) in [(0.0, 0.0), (0.04, 0.0), (0.0, 0.25e-3), (0.04, 0.25e-3)] {
             let mut f = Naca4::new(0.02, 0.14, camber, 0.4);
-            f.base.set_trailing_edge(0.25 / 1000.0);
+            f.base.set_trailing_edge(gap);
             let (x, y) = prepare_airfoil_coords(&f, 42);
             let n = x.len();
             // 42 points per side sharing one leading-edge point.
             assert_eq!((n, y.len()), (83, 83));
-            // Closed TE: the first and last points coincide.
-            assert_eq!((x[0], y[0]), (x[n - 1], y[n - 1]));
+            // The outline runs from the lower to the upper end of the gap,
+            // and from and to the same point without one.
+            assert_eq!(x[0], x[n - 1]);
+            assert!((y[n - 1] - y[0] - gap).abs() < 1.0e-12);
+            assert!(gap > 0.0 || y[0] == y[n - 1]);
             // Coordinates are still chord-scaled (max x ~ chord, not 1).
             let mx = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             assert!((mx - 0.02).abs() < 1e-3, "max x {} (chord-scaled)", mx);

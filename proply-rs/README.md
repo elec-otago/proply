@@ -224,10 +224,10 @@ cargo run --release -p proply-rs -- --lifting-line [--ar 5] [--chord-spline-n 5]
 
 ### Status / limitations
 
-Against measured 9 in propellers the power at a given thrust is off by 1.5% at
-rest and 4.2% in forward flight at about 5,000 rpm (mean error 3% too little).
+Against measured 9 in propellers the power at a given thrust is off by 1.2% at
+rest and 4.3% in forward flight at about 5,000 rpm (mean error 3% too little).
 Slower and smaller propellers do worse, because the simulated drag falls too fast
-with Reynolds number below 100,000, and the polars ignore the blunt trailing edge: see [RESEARCH.md](../RESEARCH.md).
+with Reynolds number below 100,000: see [RESEARCH.md](../RESEARCH.md).
 
 Remaining caveats: the design loop caps the attack-angle offset
 (`da ≤ 0.12 rad`) so the blade stays out of deep stall; thrust rises with
@@ -277,10 +277,8 @@ configuration.
 - `foil_simulator.rs` replicates the polar pipeline: Reynolds number
   snapped to `np.geomspace(3e4, 2e6, 20)`, PCHIP interpolation of
   cl/cd over alpha in radians, flat-plate fallback outside the envelope.
-  One deliberate deviation from the Python: the airfoil's trailing edge is
-  **closed** for the polar solve (the ~0.25 mm design gap has negligible
-  aerodynamic effect but destabilizes the boundary-layer convergence below
-  Re ≈ 2e5).  The blade geometry keeps the gap.  (Coordinate normalization
+  The section keeps its trailing-edge gap, rounded to a coarse grid of
+  chord fractions (`POLAR_GAPS` in `foil.rs`).  (Coordinate normalization
   is handled by rust-foil itself — its `set_airfoil` normalizes by default,
   matching canonical XFOIL.)
 - The STEP writer (`step_out.rs`) builds the blade as a single watertight

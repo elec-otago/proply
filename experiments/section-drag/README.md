@@ -14,6 +14,7 @@ not copied here.
 | `naca.py`, `converged.py` | twelve NACA outlines (into `conv/o`), and the share of angles that converged (from `conv/n5.csv`, `n7`, `n9`) |
 | `held_out.py LSAT OUT` | the same as `extract.py` for volume 3, sections not used before |
 | `opt_sections.rs`, `usable.py` | sections the optimizer simulated, with proply's retries, and how many are usable |
+| `blunt_naca.py OUT` | proply's NACA sections with trailing-edge gaps of 0-12% of chord |
 | `blunt_outlines.py`, `blunt_drag.py` | sections with blunt and closed trailing edges, Clark Y of several thicknesses, and the ratio of their drag |
 | `section_correction.py` | drag correction by Reynolds number from sections alone |
 | `compare.py measured.csv name=polars.csv...` | the ratio of simulated to measured drag at equal lift |

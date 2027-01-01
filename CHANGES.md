@@ -1,4 +1,29 @@
 # CHANGES
+## 2027-01-02 — Sections are simulated with their blunt trailing edge
+
+### proply-rs
+
+- **Polars include the trailing-edge gap.**  They closed it, although it is 1-9% of
+  the chord at 0.75 R on the gallery props and up to 15% near the tip.  A gap of 4%
+  costs about 15% of a section's best lift/drag.  The gap is rounded to 0, 1, 2, 3, 4,
+  6, 8, 12, 16 or 20% of the chord.
+- **A blade short of the torque can beat one that meets it**, if its thrust makes up for
+  the penalty.  Before, any blade that met the torque won.  For turnigy_CA_120 that
+  picked a nearly stalled blade with 75 N over one with 115 N from 7% less torque.  A
+  blade that exceeds the torque still loses to any that does not.
+- **Gallery** at the same torque: ntm_propdrive_42_48_650kv loses 12% thrust, LD1510 9%,
+  ntm_propdrive_28_36 gains 10% and the others change by about 3% or less.  The gain comes
+  from the search finding a better blade, not from the edge.  rotax_912_uls and
+  turnigy_CA_120 still fall short of their torque, but reach 301 of 335 Nm (was 266) and
+  13.0 of 14.05 Nm (was 12.2).
+- LD1510's outer 15% rests on fallback data: sections as thick at the edge as anywhere
+  else cannot be simulated.  Its figures are uncertain.
+- **The first design of a prop takes about three times as long** (test_prop: 1,148 polars
+  instead of 305, 11 minutes instead of 3.5).  Later ones are as fast as before.
+- Against measured propellers little changes: power is off by 1.2% at rest and 4.3% in
+  forward flight (was 1.5% and 4.2%).
+- Old cache entries are ignored (`POLAR_VERSION` 5).
+
 ## 2027-01-01 — `N_crit` 9 at every Reynolds number
 
 ### proply-rs

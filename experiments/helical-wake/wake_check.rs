@@ -18,6 +18,8 @@ impl Sda { fn load(p: &str) -> Self {
 impl FoilLike for Sda {
     fn chord(&self) -> f64 { self.c }
     fn thickness(&self) -> f64 { 0.12 }
+    // The published section's edge is 1.1% of chord thick.
+    fn trailing_edge(&self) -> f64 { 0.0111 }
     fn modify_chord(&mut self, c: f64) { self.c = c; }
     fn set_trailing_edge(&mut self, _: f64) {}
     fn hash(&self) -> String { "SDA1075".into() }

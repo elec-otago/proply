@@ -106,8 +106,17 @@ fn design_score(thrust: f64, torque: f64, q_target: f64, ideal: &IdealDisk) -> f
     score.min(SCORE_UNUSABLE - 1.0)
 }
 
-/// Whether design `a` ranks before `b`, each given as (meets the torque,
-/// score): any design that meets the torque beats any that does not.
+/// Whether a blade keeps to the torque: it meets the target or falls short.
+/// Too much torque would overload the motor.
+fn keeps_to_torque(met: bool, torque: f64, q_target: f64) -> bool {
+    met || torque < q_target
+}
+
+/// Whether design `a` ranks before `b`, each given as ([`keeps_to_torque`],
+/// score): any design within the torque beats any that overloads the motor.
+/// One that falls short pays for it in its score only, so a blade that
+/// reaches the torque by stalling does not beat one with more thrust from
+/// less torque.
 fn ranks_before(a: (bool, f64), b: (bool, f64)) -> bool {
     if a.0 != b.0 {
         a.0
@@ -1495,8 +1504,8 @@ impl Prop {
                 .map(|k| CH_FLOOR * (cap_ctl[k] / CH_FLOOR).powf(x[k].clamp(0.0, 1.0)))
                 .collect()
         };
-        // The best blade seen, with the state it was measured in.  One that
-        // meets the torque ranks before any that does not.
+        // The best blade seen, with the state it was measured in.  Its flag
+        // says whether it keeps to the torque (see [`ranks_before`]).
         let best_seen = RefCell::new(None::<(bool, f64, Vec<f64>, Matched)>);
         let obj = |x: &[f64]| -> f64 {
             let matched = meet_torque(&controls_at(x), &mut state.borrow_mut(), TORQUE_TOL);
@@ -1509,9 +1518,10 @@ impl Prop {
             };
             pb.set_message(format!("{}: T={:.3} Q={:.4}", label, b.t, b.q));
             let mut best = best_seen.borrow_mut();
-            if best.as_ref().is_none_or(|(m, s, ..)| ranks_before((met, score), (*m, *s))) {
+            let keeps = keeps_to_torque(met, b.q, q_target);
+            if best.as_ref().is_none_or(|(k, s, ..)| ranks_before((keeps, score), (*k, *s))) {
                 let x = x.iter().map(|v| v.clamp(0.0, 1.0)).collect();
-                *best = Some((met, score, x, b));
+                *best = Some((keeps, score, x, b));
             }
             score
         };
@@ -1584,10 +1594,11 @@ impl Prop {
                 break;
             }
         }
-        let Some((mut met, mut f, design_x, mut b)) = best_seen.borrow_mut().take() else {
+        let Some((keeps, mut f, design_x, mut b)) = best_seen.borrow_mut().take() else {
             crate::dprintln!("lift-line camber {}: no usable design", label);
             return None;
         };
+        let mut met = b.err <= TORQUE_TOL;
 
         // Measure the winner with a tighter torque match, so that the
         // candidates compete on thrust at the same torque.  The match can
@@ -1598,7 +1609,7 @@ impl Prop {
         da_hint.borrow_mut().0 = b.da;
         if let TorqueMatch::Met(again) = meet_torque(&controls, &mut elements, TORQUE_TOL_FINAL) {
             let score = design_score(again.t, again.q, q_target, &ideal);
-            if !met || score <= f + 1.0e-3 {
+            if !keeps || score <= f + 1.0e-3 {
                 (met, f, b) = (true, score, again);
             }
         }
@@ -1955,10 +1966,10 @@ impl Prop {
         }
         eval_pb.finish();
 
-        // Any design that meets the torque beats any that does not.
+        let keeps = |o: &PassOutcome| keeps_to_torque(o.met, o.q, q_target);
         let mut win = match outcomes
             .into_iter()
-            .reduce(|a, b| if ranks_before((b.met, b.f), (a.met, a.f)) { b } else { a })
+            .reduce(|a, b| if ranks_before((keeps(&b), b.f), (keeps(&a), a.f)) { b } else { a })
         {
             Some(w) => w,
             // No candidate produced a usable design (every pass failed to
@@ -2770,7 +2781,13 @@ mod tests {
         // Regression: of these two blades short of the torque, the one with
         // more thrust from less torque lost, ranked by its torque error.
         assert!(score(99.76, 12.38) < score(81.20, 13.18));
-        // A blade that meets the torque ranks before one that does not.
+        // Regression: a nearly stalled blade that met the torque beat this
+        // one, with half as much thrust again from less torque.
+        let rank = |t: f64, q: f64, met| (keeps_to_torque(met, q, q_target), score(t, q));
+        assert!(ranks_before(rank(114.72, 13.128, false), rank(74.70, q_target, true)));
+        // At similar thrust the blade that meets the torque wins.
+        assert!(ranks_before(rank(115.0, q_target, true), rank(114.72, 13.128, false)));
+        // A blade within the torque ranks before one that overloads the motor.
         assert!(ranks_before((true, -0.2), (false, -0.6)));
         assert!(!ranks_before((false, -0.6), (true, -0.2)));
         assert!(ranks_before((false, -0.6), (false, -0.2)));

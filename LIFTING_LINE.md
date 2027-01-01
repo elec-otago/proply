@@ -151,8 +151,8 @@ the textbook `½ρV²c(cl cosφ − cd sinφ)` form.
   thrust of an ideal actuator disk at the same shaft power.  Ideal thrust
   rises no faster than in proportion to torque, so with a weight above 1
   missing the target never pays; a much larger weight would rank blades by
-  torque alone.  In the final choice a blade that meets the torque beats
-  any that does not;
+  torque alone.  A blade that meets the torque or falls short of it beats
+  any that exceeds it;
 - the chord search is a Nelder–Mead from the full chord and from a mid-range
   chord, with every simplex vertex inside the bounds;
 - circulation and flow sanity filters (`state_defect`) reject candidates
@@ -220,9 +220,9 @@ induced velocity grew from 1.23 to 1.36 times momentum theory between 6 and 40
 stations.
 
 That comparison chose the wake model and used polars at `N_crit` 5 below Re
-100,000.  With `N_crit` 9 throughout, this model needs no drag factor: 1.5% at rest
-(5 cases, now with the two-blade DA4022) and 4.2% in forward flight (18 cases, on
-average 3.3% too little power), against 7.4% and 9.0% before.  What remains is the
+100,000.  With `N_crit` 9 throughout and blunt trailing edges it needs no drag factor: 1.2% at rest
+(5 cases, now with the two-blade DA4022) and 4.3% in forward flight (18 cases, on
+average 3.5% too little power), against 7.4% and 9.0% before.  What remains is the
 subject of [RESEARCH.md](RESEARCH.md).
 
 ## 8. Assumptions and limitations
