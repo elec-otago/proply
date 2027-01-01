@@ -27,9 +27,10 @@ entirely in your browser tab):
 - [BEM.md](BEM.md) — the blade-element momentum method (the classic
   `--bem` design path): annulus momentum balance, the Prandtl loss
   factor, and the per-station optimizer
-- [LIFTING_LINE.md](LIFTING_LINE.md) — the coupled lifting-line / vortex
-  method (the `--lifting-line` design path): trailed-wake induction, the
-  pitch-resolved hover wake model, and the circulation solver
+- [LIFTING_LINE.md](LIFTING_LINE.md) — the lifting-line method (the
+  `--lifting-line` design path): wake induction with Prandtl's tip loss, the
+  per-station solution, and the comparison with measured propellers
+- [RESEARCH.md](RESEARCH.md) — the open question of section drag
 
 ## Building
 
@@ -82,9 +83,8 @@ per-station section list).
   overriding the electric motor model derived from `motor_Kv` and
   `motor_volts`.
 - `--step-file <path>` overrides the output STEP file name.
-- `--lifting-line [--ar N]` selects the coupled lifting-line / vortex design
-  (spanwise-induced losses from the trailed wake instead of the empirical
-  tip-loss factor; `--ar` targets a minimum blade aspect ratio). The method
+- `--lifting-line [--ar N]` selects the lifting-line design (annulus momentum with
+  Prandtl's tip loss; `--ar` targets a minimum blade aspect ratio). The method
   is documented in [LIFTING_LINE.md](LIFTING_LINE.md) (summary in
   [proply-rs/README.md](proply-rs/README.md)).
 - `--mech-thickness` sizes the airfoil thickness mechanically instead of

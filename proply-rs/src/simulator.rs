@@ -27,8 +27,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::air::Air;
 use crate::cache::{PolarStore, StoredPolar};
-use crate::foil::{polar_grid_thickness, FoilLike};
+use crate::foil::{polar_grid_gap, polar_grid_thickness, FoilLike};
 use crate::pchip::Pchip;
 
 const DEG2RAD: f64 = std::f64::consts::PI / 180.0;
@@ -43,25 +44,30 @@ const N_RE: usize = 20;
 /// low-Re hub stations would otherwise jump between two very different
 /// cl/cd models across one radius).
 const RE_FLAT_PLATE: f64 = 10000.0;
-/// Physical floor on the profile drag: at these Reynolds numbers a smooth
-/// airfoil's cd never drops below ~0.008 over the working alpha range, but
-/// rust-foil occasionally "converges" with cd ~ 0 (a failed viscous solve
-/// flagged as converged).  Such a sweep produces spurious cl/cd
-/// peaks of 200+ that `best_alpha` happily chases, so those buckets
-/// are treated as degenerate (flat-plate fallback), exactly like sweeps
-/// with too few converged points.
-const CD_FLOOR: f64 = 0.004;
+/// Least profile drag a simulated point may have, as a share of the laminar
+/// friction on both sides of a flat plate (Blasius).  No section gets below
+/// that friction, but rust-foil occasionally "converges" to less, down to
+/// cd ~ 0, which makes cl/cd peaks of 200+ that `best_alpha` happily chases.
+/// A fixed floor of 0.004 was wrong both ways: thin sections really reach it
+/// above Re ~ 1e6, and at Re 1e5 it let false solutions through.
+const FRICTION_SHARE_MIN: f64 = 0.9;
 
-/// Transition-turbulence level for the e^n model.  Above [`N_CRIT_HI_RE`]
-/// the standard XFOIL free-flight value (Ncrit 9) is used; at and below it
-/// the environment is noisier (low-Re propellers/rotors run in their own
-/// turbulent wake), and Ncrit 9 makes the boundary-layer solve fail
-/// wholesale — measured on thin cambered sections (NACA 2406-class):
-/// 0 of 81 sweep points converge at Re 15k/30k with Ncrit 9, while
-/// Ncrit 5 converges 76-80 of 81 at Re 10k-30k with physical drag.
-const N_CRIT_HI_RE: f64 = 100_000.0;
-const N_CRIT_LOW_RE: f64 = 5.0;
-const N_CRIT_HIGH_RE: f64 = 9.0;
+/// The least credible cd at a Reynolds number (see [`FRICTION_SHARE_MIN`]).
+fn cd_floor(reynolds: f64) -> f64 {
+    FRICTION_SHARE_MIN * 2.0 * 1.328 / reynolds.sqrt()
+}
+
+/// Floor for polars whose Reynolds number is not at hand: [`cd_floor`] at the
+/// top of the grid.  Sweeps are cleaned point by point when they are run, so
+/// this only catches bad stored data.
+const CD_FLOOR: f64 = 0.0016;
+
+/// Critical amplification of the e^n transition model at every Reynolds
+/// number: XFOIL's standard value, for an average wind tunnel.  It was 5 up to
+/// Re 100k, because 9 did not converge there; it does now, and 5 gives 22% too
+/// little drag at Re 60k-100k on sections measured in a wind tunnel, where 9
+/// is within 8% (RESEARCH.md, experiment 1).
+const N_CRIT: f64 = 9.0;
 
 /// Version of the way polars are simulated, part of every cache key.
 /// Increase it whenever a change makes cached polars (or cached failure
@@ -69,7 +75,12 @@ const N_CRIT_HIGH_RE: f64 = 9.0;
 ///
 /// 2: sections are simulated on the 0.01 shape grid their key names, and
 /// incomplete sweeps are re-run outwards from zero lift.
-const POLAR_VERSION: u32 = 2;
+/// 3: thick cambered sections no longer fail in rust-foil, the trailing edge
+/// closes without a kink, sweeps run outwards from zero on the outlines of
+/// [`POLAR_POINTS`], and points are dropped by [`cd_floor`].
+/// 4: [`N_CRIT`] is 9 below Re 100k too.
+/// 5: sections are simulated with their trailing-edge gap.
+const POLAR_VERSION: u32 = 5;
 
 /// The cache key of one simulated polar bucket (see [`POLAR_VERSION`]).
 fn bucket_cache_key(hash: &str, reynolds: f64) -> String {
@@ -303,7 +314,28 @@ enum BucketPolar {
     /// The fallback for buckets whose sweep is degenerate: the flat plate
     /// plus the section's own drag `cd0` (see [`unsimulated_section`]).
     FlatPlate { cd0: f64 },
+    /// Filled in from the same section at the nearest Reynolds numbers that
+    /// could be simulated: `(below, friction ratio)` and `(above, ...)`,
+    /// with the weight of the second (see [`FoilSimulator::fill_bucket`]).
+    Filled {
+        below: (Rc<BucketPolar>, f64),
+        above: (Rc<BucketPolar>, f64),
+        w: f64,
+    },
 }
+
+/// Thickest section (fraction of chord) whose missing polars are filled in
+/// from other Reynolds numbers.  Thicker ones sit at the root, carry little
+/// thrust, and often fail over the whole range, each try costing a sweep.
+const FILL_THICKNESS: f64 = 0.16 + 1.0e-9;
+
+/// How many grid buckets away to look for a polar to fill a gap from (three
+/// are a factor of two in Reynolds number).
+const FILL_REACH: usize = 3;
+
+/// Profile drag falls about as Re^-0.2 between grid buckets where the
+/// boundary layer is turbulent over much of the section.
+const FILL_CD_EXPONENT: f64 = -0.2;
 
 impl BucketPolar {
     /// Interpolate a usable sweep (see [`polar_is_usable`]).
@@ -323,11 +355,39 @@ impl BucketPolar {
         }
     }
 
+    /// The angles of zero and of maximum lift of the simulated sweep, `None`
+    /// without one.
+    fn lift_range(&self) -> Option<(f64, f64)> {
+        const SAMPLES: usize = 120;
+        if let BucketPolar::Filled { below, above, w } = self {
+            return Some(lerp(below.0.lift_range()?, above.0.lift_range()?, *w));
+        }
+        let BucketPolar::Sweep { cl, lo, hi, .. } = self else {
+            return None;
+        };
+        let at = |k: usize| lo + (hi - lo) * k as f64 / SAMPLES as f64;
+        let lift: Vec<f64> = (0..=SAMPLES).map(|k| cl.eval(at(k))).collect();
+        let top = (0..=SAMPLES).max_by(|a, b| lift[*a].total_cmp(&lift[*b]))?;
+        // Zero lift is the first crossing on the way down from the maximum.
+        let zero = match (0..top).rev().find(|&k| lift[k] <= 0.0) {
+            Some(k) => at(k) + (at(k + 1) - at(k)) * lift[k] / (lift[k] - lift[k + 1]),
+            None => *lo,
+        };
+        Some((zero, at(top)))
+    }
+
     /// (cl, cd) at `alpha` (radians).
     fn eval(&self, alpha: f64) -> (f64, f64) {
         let plate = flat_plate(alpha);
         match self {
             BucketPolar::FlatPlate { cd0 } => (plate.0, plate.1 + cd0),
+            BucketPolar::Filled { below, above, w } => {
+                let of = |(polar, drag): &(Rc<BucketPolar>, f64)| {
+                    let (cl, cd) = polar.eval(alpha);
+                    (cl, cd * drag)
+                };
+                lerp(of(below), of(above), *w)
+            }
             BucketPolar::Sweep { cl, cd, lo, hi } => {
                 let w = stall_blend((alpha - hi).max(lo - alpha));
                 if w >= 1.0 {
@@ -355,21 +415,31 @@ pub struct FoilSimulator<F: FoilLike> {
     foil: Rc<RefCell<F>>,
     store: Arc<Mutex<PolarStore>>,
     polars: BucketCache,
+    /// What [`FoilSimulator::bucket_polar`] uses where the sweep failed.
+    filled: BucketCache,
     /// When set, CL/CD come from the analytic flat-plate model (2 pi alpha,
     /// 1.28 |sin alpha|) instead of simulated polars — used for testing the
     /// design chain against the Python `PlateSimulatedFoil`.
     plate_mode: bool,
+    /// The air the section moves through.
+    air: Air,
 }
 
-/// Sections this thick (fraction of chord) are not simulated: none of the 387
-/// sweeps the gallery ran at or above it converged to a usable polar.
-const UNSIMULATED_THICKNESS: f64 = 0.70 - 1.0e-9;
+/// Mach number above which the polars are not used, only the analytic model of
+/// an unsimulated section.
+const MACH_MAX: f64 = 0.97;
+
+/// Sections this thick (fraction of chord) are not simulated: none of the
+/// 1140 polars the gallery asked for at or above it was usable, against 99%
+/// of those below 40%.
+const UNSIMULATED_THICKNESS: f64 = 0.45 - 1.0e-9;
 
 /// Keyed cache of interpolated polars.  The cache belongs to one [`FoilSimulator`],
-/// whose foil shape changes in thickness only (with its chord: to hold the
-/// trailing edge, or its stiffness), so (Reynolds bucket, thickness on the
-/// polar grid) identifies the polar without hashing the foil on every lookup.
-type BucketCache = RefCell<HashMap<(u64, u64), Rc<BucketPolar>>>;
+/// whose foil changes shape only with its chord: in thickness (to hold the
+/// trailing edge, or its stiffness) and in the trailing-edge gap's share.  So
+/// (Reynolds bucket, thickness, gap), the last two on their polar grids,
+/// identifies the polar without hashing the foil on every lookup.
+type BucketCache = RefCell<HashMap<(u64, u64, u64), Rc<BucketPolar>>>;
 
 impl<F: FoilLike> FoilSimulator<F> {
     pub fn new(foil: Rc<RefCell<F>>, store: Arc<Mutex<PolarStore>>) -> Self {
@@ -377,7 +447,9 @@ impl<F: FoilLike> FoilSimulator<F> {
             foil,
             store,
             polars: RefCell::new(HashMap::new()),
+            filled: RefCell::new(HashMap::new()),
             plate_mode: false,
+            air: Air::SEA_LEVEL,
         }
     }
 
@@ -385,6 +457,25 @@ impl<F: FoilLike> FoilSimulator<F> {
     /// initial chord guess, mirroring `foil_simulator.foil.chord`).
     pub fn chord(&self) -> f64 {
         self.foil.borrow().chord()
+    }
+
+    /// Use the air of another altitude (sea level by default).
+    pub fn set_air(&mut self, air: Air) {
+        self.air = air;
+    }
+
+    pub fn air(&self) -> Air {
+        self.air
+    }
+
+    /// Reynolds number at speed `v` in this simulator's air.
+    fn reynolds(&self, v: f64) -> f64 {
+        self.foil.borrow().reynolds(v) * (crate::air::NU_0 / self.air.nu)
+    }
+
+    /// Mach number at speed `v` in this simulator's air.
+    fn mach(&self, v: f64) -> f64 {
+        self.foil.borrow().mach(v) * (crate::air::SOUND_0 / self.air.sound)
     }
 
     /// Switch to the analytic flat-plate polar model.
@@ -409,11 +500,9 @@ impl<F: FoilLike> FoilSimulator<F> {
         if self.plate_mode {
             return flat_plate(alpha);
         }
-        let (ma, re, t) = {
-            let f = self.foil.borrow();
-            (f.mach(v), f.reynolds(v), f.thickness())
-        };
-        if ma > 0.97 || re < RE_FLAT_PLATE {
+        let (ma, re) = (self.mach(v), self.reynolds(v));
+        let t = self.foil.borrow().thickness();
+        if ma > MACH_MAX || re < RE_FLAT_PLATE {
             return unsimulated_section(alpha, t, re);
         }
         if re < RE_MIN {
@@ -427,13 +516,108 @@ impl<F: FoilLike> FoilSimulator<F> {
         lerp(at_lo, at_hi, w)
     }
 
+    /// The attack angles (rad) of zero and of maximum lift at speed `v`,
+    /// blended between the bracketing Reynolds buckets like the polars themselves.  `None`
+    /// when a bucket has no simulated polar: the flat plate never stalls.
+    pub fn lift_range(&self, v: f64) -> Option<(f64, f64)> {
+        if self.plate_mode {
+            return None;
+        }
+        let (ma, re) = (self.mach(v), self.reynolds(v));
+        if ma > MACH_MAX || re < RE_FLAT_PLATE {
+            return None;
+        }
+        let (lo, hi, w) = re_bracket(re.max(RE_MIN));
+        let at_lo = self.bucket_polar(re_grid(lo)).lift_range()?;
+        if w <= 0.0 {
+            return Some(at_lo);
+        }
+        let at_hi = self.bucket_polar(re_grid(hi)).lift_range()?;
+        Some(lerp(at_lo, at_hi, w))
+    }
+
+    /// The share (0..1) of the section model at speed `v` that comes from the
+    /// section's own polars, not from a fill or the flat plate.
+    pub fn simulated_share(&self, v: f64) -> f64 {
+        if self.plate_mode {
+            return 0.0;
+        }
+        let (ma, re) = (self.mach(v), self.reynolds(v));
+        if ma > MACH_MAX || re < RE_FLAT_PLATE {
+            return 0.0;
+        }
+        let own = |k: usize| match *self.simulated_polar(re_grid(k)) {
+            BucketPolar::Sweep { .. } => 1.0,
+            _ => 0.0,
+        };
+        if re < RE_MIN {
+            return own(0) * (re / RE_FLAT_PLATE).ln() / (RE_MIN / RE_FLAT_PLATE).ln();
+        }
+        let (lo, hi, w) = re_bracket(re);
+        (1.0 - w) * own(lo) + w * own(hi)
+    }
+
     /// The section model of the single grid bucket at `reynolds` (a
-    /// [`re_grid`] point): the memoized interpolant of the cached polar,
-    /// simulated with rust-foil on first use.  This is the bucket-level
-    /// fetch the interpolation blends.
+    /// [`re_grid`] point), the fetch the interpolation blends: its simulated
+    /// polar, or one filled in where the sweep failed.
     fn bucket_polar(&self, reynolds: f64) -> Rc<BucketPolar> {
-        let thickness = polar_grid_thickness(self.foil.borrow().thickness());
-        let key = (reynolds.to_bits(), thickness.to_bits());
+        let polar = self.simulated_polar(reynolds);
+        let (thickness, gap) = self.polar_shape();
+        if !matches!(*polar, BucketPolar::FlatPlate { .. }) || thickness > FILL_THICKNESS {
+            return polar;
+        }
+        let key = (reynolds.to_bits(), thickness.to_bits(), gap.to_bits());
+        if let Some(filled) = self.filled.borrow().get(&key) {
+            return filled.clone();
+        }
+        let filled = self.fill_bucket(reynolds).map_or(polar, Rc::new);
+        self.filled.borrow_mut().insert(key, filled.clone());
+        filled
+    }
+
+    /// A stand-in for a bucket whose sweep failed: the section's nearest
+    /// simulated polars below and above in Reynolds number, blended in
+    /// log-Re, with the drag scaled by friction.  `None` when there are none
+    /// within [`FILL_REACH`].
+    fn fill_bucket(&self, reynolds: f64) -> Option<BucketPolar> {
+        let k = (0..N_RE).find(|&k| re_grid(k) >= reynolds * (1.0 - 1.0e-9))?;
+        let usable = |j: usize| {
+            let polar = self.simulated_polar(re_grid(j));
+            matches!(*polar, BucketPolar::Sweep { .. }).then(|| {
+                let drag = (re_grid(k) / re_grid(j)).powf(FILL_CD_EXPONENT);
+                (j, (polar, drag))
+            })
+        };
+        let below = (1..=FILL_REACH.min(k)).find_map(|d| usable(k - d));
+        let above = (1..=FILL_REACH.min(N_RE - 1 - k)).find_map(|d| usable(k + d));
+        Some(match (below, above) {
+            (Some((i, below)), Some((j, above))) => BucketPolar::Filled {
+                below,
+                above,
+                w: (k - i) as f64 / (j - i) as f64,
+            },
+            (Some((_, one)), None) | (None, Some((_, one))) => BucketPolar::Filled {
+                below: one.clone(),
+                above: one,
+                w: 0.0,
+            },
+            (None, None) => return None,
+        })
+    }
+
+    /// The thickness and trailing-edge gap of the section's polars: what
+    /// changes of the shape while a design runs.
+    fn polar_shape(&self) -> (f64, f64) {
+        let foil = self.foil.borrow();
+        let t = polar_grid_thickness(foil.thickness());
+        (t, polar_grid_gap(foil.trailing_edge(), t))
+    }
+
+    /// The memoized interpolant of a grid bucket's cached polar, simulated
+    /// with rust-foil on first use; the flat plate where that fails.
+    fn simulated_polar(&self, reynolds: f64) -> Rc<BucketPolar> {
+        let (thickness, gap) = self.polar_shape();
+        let key = (reynolds.to_bits(), thickness.to_bits(), gap.to_bits());
         let fallback = || BucketPolar::FlatPlate {
             cd0: section_drag(thickness, reynolds),
         };
@@ -443,22 +627,19 @@ impl<F: FoilLike> FoilSimulator<F> {
 
         let hash = self.foil.borrow().hash();
         let ck = bucket_cache_key(&hash, reynolds);
-        // A key this session (or a previous run — see
-        // load_persisted_bad_keys) already proved degenerate: skip the
-        // store and the sweep entirely — the flat-plate fallback is what
-        // the sweep would have returned anyway.
-        if bad_keys().lock().unwrap().contains(&ck) {
-            let plate = Rc::new(fallback());
-            self.polars.borrow_mut().insert(key, plate.clone());
-            return plate;
-        }
         let cached = {
             let store = self.store.lock().unwrap();
             store.get(&ck).cloned()
         };
         let polar = match &cached {
-            None if thickness >= UNSIMULATED_THICKNESS => fallback(),
+            // A good stored polar counts, even where an earlier run's sweep
+            // failed: the store may have been improved or shared since.
             Some(p) if polar_is_usable(p) => BucketPolar::from_sweep(p),
+            None if thickness >= UNSIMULATED_THICKNESS => fallback(),
+            // This session (or a previous run — see
+            // load_persisted_bad_keys) already proved the key degenerate:
+            // skip the sweep, which would end in this fallback too.
+            _ if bad_keys().lock().unwrap().contains(&ck) => fallback(),
             _ => {
                 // Claim the key (blocking while another thread simulates
                 // it), then inspect the store once the claim is ours — the
@@ -535,7 +716,8 @@ impl<F: FoilLike> FoilSimulator<F> {
     /// The Reynolds-grid buckets (warm targets) an evaluation at
     /// speed `v` will consult: the two grid buckets bracketing the foil's
     /// raw Reynolds number there (the low-Re blend zone needs only the
-    /// first bucket; below the blend floor nothing is simulated).
+    /// first bucket; below the blend floor, and above the Mach number the
+    /// polars are used up to, nothing is simulated).
     /// Split out so a worker pool can deduplicate its queue on these —
     /// adjacent stations share bracketing buckets, and per-station tasks
     /// would otherwise pile every worker onto the same first bucket.
@@ -543,8 +725,8 @@ impl<F: FoilLike> FoilSimulator<F> {
         if self.plate_mode {
             return Vec::new();
         }
-        let re = self.foil.borrow().reynolds(v);
-        if re < RE_FLAT_PLATE {
+        let re = self.reynolds(v);
+        if self.mach(v) > MACH_MAX || re < RE_FLAT_PLATE {
             return Vec::new(); // analytic branch: nothing is simulated
         }
         if re < RE_MIN {
@@ -580,22 +762,7 @@ impl<F: FoilLike> FoilSimulator<F> {
     fn xfoil_simulate_polars(&self, reynolds: f64) {
         // The section the cache key names, not this station's exact shape
         // (see [`FoilLike::polar_section`]).
-        let (x, y) = prepare_airfoil_coords(&self.foil.borrow().polar_section(), 42);
-
-        // XFOIL marches the sweep, each point starting from the previous
-        // solution, so a sweep that starts deep in negative stall can fail
-        // wholesale or lose a wide stretch of angles.  When it does, sweep
-        // again outwards from zero, where the boundary layer is easiest to
-        // start, and as a last resort combine the two.
-        let mut polar = sweep_section(&x, &y, reynolds, &[(-20.0, 20.0, 80)]);
-        if !polar_is_usable(&polar) {
-            let outward = sweep_section(&x, &y, reynolds, &[(0.0, -20.5, 41), (0.0, 20.0, 40)]);
-            polar = if polar_is_usable(&outward) {
-                outward
-            } else {
-                merge_sweeps(outward, &polar)
-            };
-        }
+        let polar = simulate_section(&self.foil.borrow().polar_section(), reynolds);
 
         let key = bucket_cache_key(&self.foil.borrow().hash(), reynolds);
         let mut store = self.store.lock().unwrap();
@@ -629,28 +796,65 @@ impl<F: FoilLike> FoilSimulator<F> {
     }
 }
 
-/// Run the alpha sweeps `(start, end, steps)` (degrees), each on a fresh
-/// solver, and return the converged points in ascending alpha.
+/// Simulate a section's polar.  Whether the viscous solve converges is partly
+/// luck, so a section whose sweep comes back incomplete is tried again on the
+/// other outlines of [`POLAR_POINTS`], and as a last resort all that converged
+/// is put together.  What comes back may still be incomplete.
+fn simulate_section(foil: &impl FoilLike, reynolds: f64) -> StoredPolar {
+    let mut all: Option<StoredPolar> = None;
+    for n_points in POLAR_POINTS {
+        let (x, y) = prepare_airfoil_coords(foil, n_points);
+        // Each point starts from the previous solution, so sweep outwards
+        // from zero, where the boundary layer is easiest to start.  Starting
+        // in deep negative stall lost a third of the sections.
+        let polar = sweep_section(&x, &y, reynolds, &[(0.0, -0.5, 41), (0.5, 0.5, 39)]);
+        if polar_is_usable(&polar) {
+            return polar;
+        }
+        let both = match all {
+            Some(earlier) => merge_sweeps(earlier, &polar),
+            None => polar,
+        };
+        if polar_is_usable(&both) {
+            return both;
+        }
+        all = Some(both);
+    }
+    all.expect("POLAR_POINTS is not empty")
+}
+
+/// Give a sweep up after this many angles in a row without a solution: it is
+/// then past the stall, where each failure costs more than ten good points.
+const MAX_FAILURES: usize = 6;
+
+/// Run the alpha sweeps `(start, step, points)` (degrees), each on a fresh
+/// solver, and return the converged points in ascending alpha, without those
+/// of impossibly low drag ([`cd_floor`]).
 fn sweep_section(x: &[f64], y: &[f64], reynolds: f64, sweeps: &[(f64, f64, usize)]) -> StoredPolar {
     let mut points: Vec<(f64, f64, f64)> = Vec::new();
-    for &(start, end, steps) in sweeps {
+    for &(start, step, n) in sweeps {
         let mut xf = rust_foil::XFoil::new();
         xf.set_show_output(false);
         xf.set_airfoil(x, y);
         xf.set_reynolds(reynolds);
         xf.set_max_iter(80);
-        // Low-Re buckets trip transition early (see [`N_CRIT_HI_RE`]): the
-        // e^n critical amplification is lowered there so the viscous solve
-        // converges at all.
-        xf.set_n_crit(if reynolds <= N_CRIT_HI_RE {
-            N_CRIT_LOW_RE
-        } else {
-            N_CRIT_HIGH_RE
-        });
-        for (alpha_deg, cl, cd, _cm, _cp, converged) in xf.aseq(start, end, steps) {
-            if converged {
+        xf.set_n_crit(N_CRIT);
+        let mut failures = 0;
+        for i in 0..n {
+            let alpha_deg = start + step * i as f64;
+            // A sweep of one point, continuing from the solver's last state.
+            let (_, cl, cd, _, _, converged) = xf.aseq(alpha_deg, alpha_deg + step, 1)[0];
+            if converged && cl.is_finite() && cd > cd_floor(reynolds) {
                 points.push((alpha_deg * DEG2RAD, cl, cd));
+                failures = 0;
+                continue;
             }
+            failures += 1;
+            if failures >= MAX_FAILURES {
+                break;
+            }
+            // A failed solution is a bad start for the next point.
+            xf.reset_bls();
         }
     }
     ascending(points)
@@ -682,52 +886,47 @@ fn ascending(mut points: Vec<(f64, f64, f64)>) -> StoredPolar {
     }
 }
 
-/// Build the airfoil coordinate pair fed to rust-foil for a polar sweep,
-/// exactly as the Python's `xfoil_simulate_polars` does — except that the
-/// trailing edge is closed.
+/// Points per side of the outlines the polars are simulated on, in the order
+/// they are tried.  The outline points become the panel nodes, so this sets
+/// the resolution and the cost: 42 is within 3% of the best L/D at 100 and
+/// takes a third of the time of 70.  The finer ones converge for most of the
+/// thin sections above Re ~ 5e5 that fail on it.
+const POLAR_POINTS: [usize; 3] = [42, 70, 55];
+
+/// Build the airfoil coordinate pair fed to rust-foil for a polar sweep: from
+/// the trailing edge along the lower surface, around the leading edge (a
+/// single point) and back.
 ///
 /// rust-foil normalizes the input to unit chord itself (its `set_airfoil`
 /// default, matching canonical XFOIL), so the chord-scaled coordinates can
-/// be passed through as-is.  The TE close is a deliberate deviation: the
-/// proply TE gap (~0.25 mm) has negligible aerodynamic effect but
-/// destabilizes the low-Reynolds boundary-layer solve (rust-foil, like the
-/// XFOIL family, struggles to converge an open-TE boundary layer below
-/// Re ~ 2e5; the converged values there are non-physical).  The design
-/// geometry keeps the gap.
+/// be passed through as-is.  The two surfaces end at different x on a
+/// cambered section, and short of the trailing edge, so their ends are moved
+/// above one another, as far apart as the section's trailing-edge gap (the
+/// same point without one).  The shift grows linearly along the chord: moving
+/// the end points alone left a kink there, which spoils the Kutta condition.
 fn prepare_airfoil_coords(foil: &impl FoilLike, n_points: usize) -> (Vec<f64>, Vec<f64>) {
     let (xl, yl, xu, yu) = foil.get_shape_points(n_points);
-
-    // xcoords = concat(xl[::-1], xu), ycoords likewise: from the TE,
-    // around the LE, back to the TE.
-    let mut xc: Vec<f64> = xl.iter().rev().copied().collect();
-    let mut yc: Vec<f64> = yl.iter().rev().copied().collect();
-    for i in 0..n_points {
-        xc.push(xu[i]);
-        yc.push(yu[i]);
-    }
-
-    // Chop off overhang: keep points with x <= xcoords[0].
-    let x0 = xc[0];
-    let mut kept_x = Vec::new();
-    let mut kept_y = Vec::new();
-    for (x, y) in xc.iter().zip(yc.iter()) {
-        if *x <= x0 {
-            kept_x.push(*x);
-            kept_y.push(*y);
-        }
-    }
-
-    // Close the trailing edge by replacing the two TE endpoints with their
-    // mean (see the function docs above).
-    let n = kept_x.len();
-    let mean_x = 0.5 * (kept_x[0] + kept_x[n - 1]);
-    let mean_y = 0.5 * (kept_y[0] + kept_y[n - 1]);
-    kept_x[0] = mean_x;
-    kept_y[0] = mean_y;
-    kept_x[n - 1] = mean_x;
-    kept_y[n - 1] = mean_y;
-
-    (kept_x, kept_y)
+    let last = n_points - 1;
+    let end = (0.5 * (xl[last] + xu[last]), 0.5 * (yl[last] + yu[last]));
+    let half_gap = 0.5 * foil.trailing_edge() * foil.chord();
+    let to_end = |x: &[f64], y: &[f64], end: (f64, f64)| -> Vec<(f64, f64)> {
+        let (dx, dy) = (end.0 - x[last], end.1 - y[last]);
+        let mut side: Vec<(f64, f64)> = x
+            .iter()
+            .zip(y)
+            .map(|(&xi, &yi)| {
+                let w = (xi / x[last]).clamp(0.0, 1.0);
+                (xi + w * dx, yi + w * dy)
+            })
+            .collect();
+        side[last] = end; // exactly, not to rounding
+        side
+    };
+    let mut points = to_end(&xl, &yl, (end.0, end.1 - half_gap));
+    points.reverse();
+    points.extend(to_end(&xu, &yu, (end.0, end.1 + half_gap)));
+    points.dedup(); // both surfaces start at the leading edge
+    points.into_iter().unzip()
 }
 
 /// Convenience: build a shared polar store, loaded from `path`.
@@ -796,6 +995,10 @@ mod tests {
             vec![RE_MIN]
         );
         assert!(fs.warm_plan(v_for(RE_FLAT_PLATE * 0.9)).is_empty());
+        // Above the Mach limit the evaluation uses no polar either.
+        let sound = crate::air::SOUND_0;
+        assert!(!fs.warm_plan(0.9 * sound).is_empty());
+        assert!(fs.warm_plan(sound).is_empty());
     }
 
     #[test]
@@ -1075,6 +1278,20 @@ mod tests {
     }
 
     #[test]
+    fn zero_and_maximum_lift_are_those_of_the_simulated_sweep() {
+        let mut sweep = sweep_with_hole(99.0..99.0);
+        for (a, cl) in sweep.alpha.iter().zip(sweep.cl.iter_mut()) {
+            // Lift peaks at 10 degrees; the flat plate beyond keeps rising.
+            *cl = 1.2 - 40.0 * (a - 10.0 * DEG2RAD).powi(2);
+        }
+        let (zero, stall) = BucketPolar::from_sweep(&sweep).lift_range().unwrap();
+        // 1.2 = 40 (a - 10 deg)^2 at 9.92 deg below the peak.
+        assert!((zero / DEG2RAD - 0.08).abs() < 0.2, "{}", zero / DEG2RAD);
+        assert!((stall / DEG2RAD - 10.0).abs() < 0.5, "{}", stall / DEG2RAD);
+        assert!(BucketPolar::FlatPlate { cd0: 0.02 }.lift_range().is_none());
+    }
+
+    #[test]
     fn drag_stays_positive_and_polars_continuous_at_every_angle() {
         for hole in [99.0..99.0, 12.0..20.5, -20.5..-6.0, 2.0..4.0] {
             let sweep = sweep_with_hole(hole.clone());
@@ -1148,8 +1365,9 @@ mod tests {
         // every design pass used to dominate warm runs (the honda cache
         // held 29 such polars of 348; a re-run spent ~90% of its time
         // re-simulating them).  If the code regressed and re-swept, the
-        // *real* polar (cd ~ 0.008 at 5°) would come back instead of the
-        // flat-plate fallback, and this assertion fails.
+        // *real* polar would come back instead of the flat-plate fallback.
+        // (What an evaluation then uses may be filled in from other Reynolds
+        // numbers: see `failed_sweeps_use_the_fill_and_say_so`.)
         let chord = 0.06;
         let v = 22.0; // Re ~ 87k, between two buckets
         // A foil configuration no other test uses, so the session-wide
@@ -1176,20 +1394,34 @@ mod tests {
                 .unwrap()
                 .insert(key, StoredPolar { alpha, cl, cd });
         }
-        let a = 5.0 * DEG2RAD;
-        let cd = fs.get_cd(v, a);
-        let cd_expected = {
-            // Blended between the two buckets, each with its own friction.
-            let (lo, hi, w) = re_bracket(re_raw);
-            let at = |i| unsimulated_section(a, 0.14, re_grid(i)).1;
-            (1.0 - w) * at(lo) + w * at(hi)
-        };
-        assert!(
-            (cd - cd_expected).abs() < 1.0e-12,
-            "cd {} should be the flat-plate fallback {} (a stored degenerate polar must not be re-simulated)",
-            cd,
-            cd_expected
-        );
+        for g in [re_grid(lo), re_grid(hi)] {
+            assert!(
+                matches!(*fs.simulated_polar(g), BucketPolar::FlatPlate { cd0 }
+                    if cd0 == section_drag(0.14, g)),
+                "a stored degenerate polar must not be re-simulated"
+            );
+            let store = store.lock().unwrap();
+            let kept = store.get(&bucket_cache_key(&f.hash(), g)).unwrap();
+            assert!(kept.cd.iter().all(|&cd| cd == 1.0e-9), "stored sweep replaced");
+        }
+    }
+
+    #[test]
+    fn a_good_stored_polar_beats_a_stale_bad_key() {
+        // Regression: a key in the sidecar hid the store's polar for good,
+        // even after the store was regenerated.  (A section no other test
+        // uses: the bad keys are shared by the whole process.)
+        let f = Naca4::new(0.05, 0.13, 0.03, 0.3);
+        let store = test_store();
+        seed_bucket(&f, &store, re_grid(8), 0.8);
+        let bad = |k: usize| bucket_cache_key(&f.hash(), re_grid(k));
+        bad_keys().lock().unwrap().extend([bad(8), bad(9)]);
+        let fs = FoilSimulator::new(Rc::new(RefCell::new(f.clone())), store.clone());
+        assert!(matches!(*fs.simulated_polar(re_grid(8)), BucketPolar::Sweep { .. }));
+        // Without a stored polar the key still saves the sweep.
+        assert!(matches!(*fs.simulated_polar(re_grid(9)), BucketPolar::FlatPlate { .. }));
+        assert!(store.lock().unwrap().get(&bad(9)).is_none());
+        bad_keys().lock().unwrap().retain(|k| *k != bad(8) && *k != bad(9));
     }
 
     #[test]
@@ -1220,26 +1452,135 @@ mod tests {
     }
 
     #[test]
-    fn airfoil_coords_close_the_trailing_edge() {
-        // Regression test for the polar-preparation fix: rust-foil needs a
-        // closed-TE airfoil or the low-Reynolds viscous solution breaks.
-        // (Normalization is rust-foil's own default now; the coordinates
-        // stay chord-scaled here.)
-        let mut f = Naca4::new(0.02, 0.10, 0.0, 0.4);
-        f.base.set_trailing_edge(0.25 / 1000.0);
-        let (x, y) = prepare_airfoil_coords(&f, 42);
-        let n = x.len();
-        assert_eq!(n, y.len());
-        // Closed TE: the first and last points coincide.
-        assert!((x[0] - x[n - 1]).abs() < 1e-12, "TE not closed");
-        assert!((y[0] - y[n - 1]).abs() < 1e-12, "TE not closed");
-        // Coordinates are still chord-scaled (max x ~ chord, not 1).
-        let mut mx = f64::NEG_INFINITY;
-        for v in &x {
-            mx = mx.max(*v);
+    fn airfoil_coords_keep_the_trailing_edge_gap() {
+        // (Normalization is rust-foil's own default; the coordinates stay
+        // chord-scaled here.)
+        for (camber, gap) in [(0.0, 0.0), (0.04, 0.0), (0.0, 0.25e-3), (0.04, 0.25e-3)] {
+            let mut f = Naca4::new(0.02, 0.14, camber, 0.4);
+            f.base.set_trailing_edge(gap);
+            let (x, y) = prepare_airfoil_coords(&f, 42);
+            let n = x.len();
+            // 42 points per side sharing one leading-edge point.
+            assert_eq!((n, y.len()), (83, 83));
+            // The outline runs from the lower to the upper end of the gap,
+            // and from and to the same point without one.
+            assert_eq!(x[0], x[n - 1]);
+            assert!((y[n - 1] - y[0] - gap).abs() < 1.0e-12);
+            assert!(gap > 0.0 || y[0] == y[n - 1]);
+            // Coordinates are still chord-scaled (max x ~ chord, not 1).
+            let mx = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            assert!((mx - 0.02).abs() < 1e-3, "max x {} (chord-scaled)", mx);
+            // Regression: moving only the end points kinked the outline by
+            // 20 degrees and more.  Both surfaces reach the edge smoothly.
+            let heading = |i: usize| (y[i + 1] - y[i]).atan2((x[i + 1] - x[i]).abs());
+            for (i, j) in [(0, 1), (n - 2, n - 3)] {
+                let turn = (heading(i) - heading(j)).abs();
+                assert!(turn < 3.0 * DEG2RAD, "camber {camber}: kink {}", turn / DEG2RAD);
+            }
         }
-        assert!((mx - 0.02).abs() < 1e-3, "max x {} (chord-scaled)", mx);
-        // 84 points (42 per side), and the LE is a single point.
-        assert_eq!(n, 84);
+    }
+
+    /// Share of the sections up to 16% thick that get a usable polar between
+    /// Re 50k and 2 million.  Takes about six minutes in release
+    /// mode on 8 cores:
+    /// `cargo test --release -p proply-rs --lib -- --ignored --nocapture polar_coverage`
+    #[test]
+    #[ignore = "slow survey"]
+    fn polar_coverage() {
+        let mut tasks = Vec::new();
+        for camber in [0.0, 0.02, 0.04, 0.06] {
+            for t in [0.06, 0.08, 0.10, 0.12, 0.14, 0.16] {
+                for k in (0..N_RE).filter(|&k| re_grid(k) >= 5.0e4) {
+                    tasks.push((camber, t, k));
+                }
+            }
+        }
+        // `POLAR_COVERAGE_ONLY=file` checks just the "camber thickness Re"
+        // lines of that file.
+        if let Ok(path) = std::env::var("POLAR_COVERAGE_ONLY") {
+            let text = std::fs::read_to_string(path).unwrap();
+            let wanted: Vec<&str> = text.lines().collect();
+            tasks.retain(|&(m, t, k)| {
+                wanted.contains(&format!("{m} {t} {:.0}", re_grid(k)).as_str())
+            });
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(camber, t, k)) = tasks.get(i) else { break };
+                    let foil = Rc::new(RefCell::new(Naca4::new(1.0, t, camber, 0.4)));
+                    let store = Arc::new(Mutex::new(PolarStore::load("/nonexistent/cache.json")));
+                    let polar = FoilSimulator::new(foil, store).simulated_polar(re_grid(k));
+                    if matches!(*polar, BucketPolar::FlatPlate { .. }) {
+                        let mut failed = failed.lock().unwrap();
+                        println!("unusable: camber {camber} thickness {t} Re {:.0}", re_grid(k));
+                        failed.push((camber, t, k));
+                    }
+                });
+            }
+        });
+        let share = 1.0 - failed.lock().unwrap().len() as f64 / tasks.len() as f64;
+        println!("usable: {:.1}% of {}", 100.0 * share, tasks.len());
+        assert!(share > 0.95, "{:.1}%", 100.0 * share);
+    }
+
+    #[test]
+    fn hidden_polars_are_filled_in() {
+        // Hide a good polar and fill it from its neighbours: the best L/D and
+        // the lift must come back within 10%.
+        let peak = |p: &BucketPolar| {
+            (0..=60)
+                .map(|i| p.eval(i as f64 * 0.2 * DEG2RAD))
+                .map(|(cl, cd)| cl / cd)
+                .fold(0.0, f64::max)
+        };
+        for (camber, t, k) in [(0.02, 0.12, 9), (0.04, 0.10, 12), (0.02, 0.08, 7)] {
+            let foil = Rc::new(RefCell::new(Naca4::new(1.0, t, camber, 0.4)));
+            let store = Arc::new(Mutex::new(PolarStore::in_memory()));
+            let fs = FoilSimulator::new(foil, store);
+            let own = fs.simulated_polar(re_grid(k));
+            assert!(matches!(*own, BucketPolar::Sweep { .. }));
+            let filled = fs.fill_bucket(re_grid(k)).unwrap();
+            let (want, got) = (peak(&own), peak(&filled));
+            assert!((got / want - 1.0).abs() < 0.1, "m={camber} t={t} k={k}: L/D {got} vs {want}");
+            let (want, got) = (own.eval(4.0 * DEG2RAD).0, filled.eval(4.0 * DEG2RAD).0);
+            assert!((got / want - 1.0).abs() < 0.1, "m={camber} t={t} k={k}: cl {got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn failed_sweeps_use_the_fill_and_say_so() {
+        let chord = 1.0;
+        let f = Naca4::new(chord, 0.10, 0.02, 0.4);
+        let store = Arc::new(Mutex::new(PolarStore::in_memory()));
+        seed_bucket(&f, &store, re_grid(9), 0.8);
+        seed_bucket(&f, &store, re_grid(11), 1.0);
+        let failed = StoredPolar { alpha: vec![], cl: vec![], cd: vec![] };
+        let key = bucket_cache_key(&f.hash(), re_grid(10));
+        store.lock().unwrap().insert(key, failed);
+        let fs = FoilSimulator::new(Rc::new(RefCell::new(f)), store);
+        let v = re_grid(10) * NU_AIR / chord;
+        let a = 5.0 * DEG2RAD;
+        let cl = fs.get_cl(v, a) / (2.0 * std::f64::consts::PI * a);
+        assert!((cl - 0.9).abs() < 1e-6, "halfway between the neighbours: {cl}");
+        assert!(fs.simulated_share(v) < 1e-6);
+        assert!(fs.simulated_share(re_grid(9) * NU_AIR / chord) > 1.0 - 1e-6);
+    }
+
+    #[test]
+    fn thick_cambered_sections_can_be_simulated() {
+        // Regression: no section with 4% camber and 13% thickness or more had
+        // a polar, so the design saw them as flat plates.
+        for (camber, t) in [(0.04, 0.14), (0.04, 0.20), (0.06, 0.16)] {
+            let f = Naca4::new(1.0, t, camber, 0.4);
+            let (x, y) = prepare_airfoil_coords(&f, POLAR_POINTS[0]);
+            let p = sweep_section(&x, &y, 2.0e5, &[(0.0, 1.0, 5)]);
+            assert!(p.alpha.len() >= 4, "m={camber} t={t}: {} points", p.alpha.len());
+            assert!(p.cl.iter().all(|cl| (0.2..1.4).contains(cl)), "m={camber} t={t}: {:?}", p.cl);
+            assert!(p.cd.iter().all(|cd| (0.008..0.04).contains(cd)), "m={camber} t={t}: {:?}", p.cd);
+        }
     }
 }

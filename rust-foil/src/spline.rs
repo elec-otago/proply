@@ -375,15 +375,12 @@ pub fn segspl(x: &[f64], xs: &mut [f64], s: &[f64]) {
     let mut iseg0 = 0usize;
     for iseg in 1..n - 2 {
         if s[iseg] == s[iseg + 1] {
-            let nseg = iseg - iseg0 + 1;
-            splind(&x[iseg0..], &mut xs[iseg0..], &s[iseg0..], -999.0, -999.0);
+            splind(&x[iseg0..=iseg], &mut xs[iseg0..=iseg], &s[iseg0..=iseg], -999.0, -999.0);
             iseg0 = iseg + 1;
         }
     }
 
-    let nseg = n - iseg0;
     splind(&x[iseg0..], &mut xs[iseg0..], &s[iseg0..], -999.0, -999.0);
-    let _ = nseg;
 }
 
 /// Like [`segspl`] with specified endpoint derivatives.
@@ -399,8 +396,7 @@ pub fn segspld(x: &[f64], xs: &mut [f64], s: &[f64], xs1: f64, xs2: f64) {
     let mut iseg0 = 0usize;
     for iseg in 1..n - 2 {
         if s[iseg] == s[iseg + 1] {
-            let nseg = iseg - iseg0 + 1;
-            splind(&x[iseg0..], &mut xs[iseg0..], &s[iseg0..], xs1, xs2);
+            splind(&x[iseg0..=iseg], &mut xs[iseg0..=iseg], &s[iseg0..=iseg], xs1, xs2);
             iseg0 = iseg + 1;
         }
     }

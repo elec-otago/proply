@@ -85,14 +85,20 @@ impl<F: FoilLike> BladeElement<F> {
         self.twist
     }
 
+    /// Air density relative to the sea level of [`optimize::d_t`]; the
+    /// momentum loads are proportional to it.
+    fn density_ratio(&self) -> f64 {
+        self.fs.air().rho / optimize::RHO
+    }
+
     /// Element thrust (newtons).
     pub fn d_t(&self) -> f64 {
-        optimize::d_t(self.dv, self.r, self.dr, self.u_0)
+        self.density_ratio() * optimize::d_t(self.dv, self.r, self.dr, self.u_0)
     }
 
     /// Element torque (N m).
     pub fn d_m(&self) -> f64 {
-        optimize::d_m(self.dv, self.a_prime, self.r, self.dr, self.omega, self.u_0)
+        self.density_ratio() * optimize::d_m(self.dv, self.a_prime, self.r, self.dr, self.omega, self.u_0)
     }
 
     /// Run one BEM iteration against the current induced velocity.

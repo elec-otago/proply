@@ -53,8 +53,8 @@ propeller.  The propeller is written as a STEP (AP242) file.
 
 DESIGN OPTIONS:
     --bem                  Use the blade-element momentum design loop.
-    --lifting-line         Use the coupled vortex lifting-line design loop
-                           (spanwise-induced losses; smooth chord).
+    --lifting-line         Use the lifting-line design loop (annulus momentum
+                           with tip loss; smooth chord).
     --param <FILE>         JSON propeller parameter file
                            (default: prop_design.json).
     --n <N>                STEP loft resolution: chordwise sample points
@@ -219,7 +219,7 @@ fn parse_args() -> Result<Args, String> {
             "--mesh-file" => a.mesh_file = Some(value()?),
             "--log" => a.log = Some(value()?),
             "--plate" => a.plate = Some(true), // testing: analytic flat-plate polars
-            "--lifting-line" => a.lifting_line = Some(true), // coupled vortex-lattice design
+            "--lifting-line" => a.lifting_line = Some(true), // the default loop
             "--ar" => a.ar = Some(value()?.parse().map_err(|_| "bad --ar".to_string())?),
             "--chord-spline-n" => {
                 a.chord_spline_n = Some(

@@ -1,0 +1,172 @@
+diff -u -r a/proply-rs/src/lift_line.rs b/proply-rs/src/lift_line.rs
+--- a/proply-rs/src/lift_line.rs	2027-01-01 10:33:05.811316886 +1300
++++ b/proply-rs/src/lift_line.rs	2027-01-01 10:33:05.814766869 +1300
+@@ -828,6 +828,9 @@
+     pub vdiag: Vec<f64>,
+     n_blades: usize,
+     dr: Vec<f64>,
++    pub stack_scale: f64,
++    pub tip_loss: bool,
++    pub full_area: bool,
+ }
+ 
+ impl Influence {
+@@ -857,6 +860,20 @@
+     /// iteration of the wake-pitch fixed point.  Loose wakes use the
+     /// continuous average instead ([`cylinder_gain`]).
+     pub fn axial_matrix(&self, tanp: &[f64]) -> Vec<f64> {
++        let mut u = self.axial_matrix0(tanp);
++        if self.tip_loss {
++            let m = self.vdiag.len();
++            let rt = self.edge[m];
++            let h = tanp[m].clamp(TANP_MIN, TANP_MAX) * rt;
++            for i in 0..m {
++                let f = 0.5 * self.n_blades as f64 * (1.0 - self.r[i] / rt) * (1.0 + (rt / h).powi(2)).sqrt();
++                let ff = (2.0 / std::f64::consts::PI * (-f).exp().acos()).max(0.05);
++                for j in 0..m { u[i * m + j] /= ff; }
++            }
++        }
++        u
++    }
++    fn axial_matrix0(&self, tanp: &[f64]) -> Vec<f64> {
+         let m = self.vdiag.len();
+         let pref = AXIAL_K * self.n_blades as f64 / (2.0 * std::f64::consts::PI);
+         let reach = WAKE_REACH * self.r[self.r.len() - 1];
+@@ -895,7 +912,7 @@
+                     }
+                     sum += self.z_interp(row + j, z);
+                 }
+-                s[row + j] = tight * STACK_SCALE * sum;
++                s[row + j] = tight * self.stack_scale * sum;
+             }
+         }
+         for ci in 0..m {
+@@ -969,9 +986,15 @@
+         vdiag,
+         n_blades,
+         dr,
++        stack_scale: envf("EXP_STACK", STACK_SCALE),
++        tip_loss: envf("EXP_TIPLOSS", 0.0) > 0.0,
++        full_area: envf("EXP_AREA", 0.0) > 0.0,
+     }
+ }
+ 
++pub fn envf(k: &str, d: f64) -> f64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
++
++
+ /// Solve the coupled lifting line for one operating point, reusing a
+ /// precomputed [`Influence`] (see [`influence`]).  `stations[i].c` must equal
+ /// `fs[i].chord()` and `stations[i].r` must match the radii `infl` was built
+@@ -1043,7 +1066,7 @@
+     // [`wake_tightness`]) weights the turn-stack (tight/hover wakes)
+     // against the vortex cylinder (loose wakes) on the wake pitch ratio
+     // x = 2 pi u_p / (omega R_tip).
+-    let area = momentum_area(&r);
++    let area = if infl.full_area { std::f64::consts::PI * (infl.edge[m].powi(2) - infl.edge[0].max(0.0).powi(2)) } else { momentum_area(&r) };
+     let wake_tanp = |u_p: f64| -> Vec<f64> {
+         infl.edge
+             .iter()
+@@ -1650,6 +1673,7 @@
+         let u_disk = 0.5 * w;
+         let loaded: Vec<f64> = (i0..radii.len()).map(|i| res.u_i[i]).collect();
+         let u_avg = loaded.iter().sum::<f64>() / loaded.len() as f64;
++        println!("HOVER unweighted ui/disk {:.3}  loaded-area thrust-weighted {:.3}", u_avg/u_disk, (i0..radii.len()).map(|i| res.u_i[i]*res.d_thrust[i]).sum::<f64>()/(i0..radii.len()).map(|i| res.d_thrust[i]).sum::<f64>()/u_disk);
+         assert!(
+             u_avg > 0.0 && u_avg.is_finite(),
+             "hover mean axial induction {} not positive/finite",
+diff -u -r a/proply-rs/src/optimize.rs b/proply-rs/src/optimize.rs
+--- a/proply-rs/src/optimize.rs	2027-01-01 10:33:05.834528718 +1300
++++ b/proply-rs/src/optimize.rs	2027-01-01 10:33:05.842876244 +1300
+@@ -362,7 +362,11 @@
+         let x0v = x0.to_vec();
+         simplex.push((x0v.clone(), fpen(&x0v)));
+         for i in 0..n {
+-            let step = if x0[i] != 0.0 { 0.05 * x0[i] } else { 0.00025 };
++            let step = if crate::lift_line::envf("EXP_OBJ", 0.0) > 0.0 && bounds[i].is_some() {
++                let (lo, hi) = bounds[i].unwrap();
++                let d = 0.15 * (hi - lo);
++                if x0[i] + d > hi { -d } else { d }
++            } else if x0[i] != 0.0 { 0.05 * x0[i] } else { 0.00025 };
+             let mut xi = x0v.clone();
+             xi[i] += step;
+             simplex.push((xi.clone(), fpen(&xi)));
+diff -u -r a/proply-rs/src/prop.rs b/proply-rs/src/prop.rs
+--- a/proply-rs/src/prop.rs	2027-01-01 10:33:05.821380619 +1300
++++ b/proply-rs/src/prop.rs	2027-01-01 10:33:05.823722408 +1300
+@@ -1289,7 +1289,7 @@
+                     let (t, q, alphas, chords, g, phis, state) = eval(controls, hd, elems, &cur);
+                     let err = (q - q_target).abs() / q_target.max(1.0e-9);
+                     cur = g;
+-                    if err <= 0.03 && physical(q, &cur, &state) {
++                    if err <= (if lift_line::envf("EXP_OBJ", 0.0) > 0.0 { 0.002 } else { 0.03 }) && physical(q, &cur, &state) {
+                         *pg_r.borrow_mut() = cur.clone();
+                         crate::dprintln!(
+                             "lift-line [{}] ctrl=[{}] da={:.3} (warm): T={:.4} Q={:.4}",
+@@ -1339,7 +1339,7 @@
+                 prev = Some((da, q));
+             }
+             if let Some((mut lo, mut hi)) = bracket {
+-                for _ in 0..6 {
++                for _ in 0..(if lift_line::envf("EXP_OBJ", 0.0) > 0.0 { 14 } else { 6 }) {
+                     let mid = 0.5 * (lo + hi);
+                     let (t, q, alphas, chords, g, phis, state) = eval(controls, mid, elems, &cur);
+                     cur = g;
+@@ -1366,6 +1366,7 @@
+             }
+         };
+ 
++        let t_ref = (2.0 * 1.225 * std::f64::consts::PI * param.radius.powi(2) * (q_target * omega).powi(2)).cbrt();
+         let obj = |x: &[f64]| -> f64 {
+             let controls: Vec<f64> = (0..n_ctrl)
+                 .map(|k| CH_FLOOR * (cap_ctl[k] / CH_FLOOR).powf(x[k].clamp(0.0, 1.0)))
+@@ -1396,7 +1397,11 @@
+             // that cannot absorb the demanded torque is not the operating
+             // point) and then maximise the resulting thrust — at the fixed
+             // shaft power Q·ω, thrust ⇔ efficiency.
+-            1000.0 * err - t
++            if lift_line::envf("EXP_LOG", 0.0) > 0.0 { crate::dprintln!("OBJ {label} err={err:.5} t={t:.4} q={q:.5}"); }
++            if lift_line::envf("EXP_OBJ", 0.0) > 0.0 {
++                let _ = &q;
++                100.0 * t_ref * (err - 0.005).max(0.0) - t * (q_target / q.max(1.0e-9)).clamp(0.9, 1.1).powf(0.8)
++            } else { 1000.0 * err - t }
+         };
+ 
+         let nm = optimize::NelderMead {
+@@ -1424,6 +1429,7 @@
+             runs.push(full_chord);
+         }
+         let mut best_x: Vec<f64> = vec![1.0; n_ctrl];
++        if lift_line::envf("EXP_OBJ", 0.0) > 0.0 { runs.push(vec![0.7; n_ctrl]); }
+         let mut best_f = f64::INFINITY;
+         for x0 in runs {
+             let (x, f) = nm.minimize(obj, &x0, &bounds);
+@@ -2328,6 +2334,20 @@
+                 (q, t)
+             }
+         };
++        for (name, st, tl) in [("current", 4.3, false), ("exact", 2.0 * std::f64::consts::PI / 2.22, false), ("exact+tip", 2.0 * std::f64::consts::PI / 2.22, true)] {
++            let mut i2 = lift_line::influence(&rr, n_blades);
++            i2.stack_scale = st; i2.tip_loss = tl; i2.full_area = name != "current";
++            let mut an = |pitch: f64, seed: &[f64]| -> Option<lift_line::LiftLineResult> {
++                let stations: Vec<Station> = (0..m).map(|i| Station { r: rr[i], c: elements[i].foil.borrow().chord(), alpha: elements[i].get_twist() + pitch }).collect();
++                let fs_refs: Vec<&FoilSimulator<FoilFamily>> = elements.iter().map(|be| &be.fs).collect();
++                let r = lift_line::analyse_with_influence(&stations, n_blades, omega, u_0, &fs_refs, seed, &i2);
++                physical(&r).then_some(r)
++            };
++            match trim_pitch(q_trim, &res.gamma, &mut an) {
++                Some((p, r)) => println!("REEVAL {name}: T={:.4} Q={:.4} pitch={:+.2}", r.thrust, r.torque, p.to_degrees()),
++                None => println!("REEVAL {name}: none"),
++            }
++        }
+         err = (q - q_target).abs() / target;
+         for (i, &ri) in rr.iter().enumerate() {
+             crate::dprintln!(
+@@ -2374,7 +2394,7 @@
+ /// state, or `None` when it has no usable one; each solve is seeded with the
+ /// closest state so far, to stay on its branch.  Returns the closest state
+ /// found, or `None` when the untrimmed blade itself has no usable state.
+-fn trim_pitch(
++pub fn trim_pitch(
+     q_target: f64,
+     seed: &[f64],
+     analyse: &mut dyn FnMut(f64, &[f64]) -> Option<lift_line::LiftLineResult>,

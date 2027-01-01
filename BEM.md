@@ -4,7 +4,7 @@ How `proply-rs` sizes a propeller with classic blade-element momentum
 theory, as implemented in `proply-rs/src/blade_element.rs`,
 `proply-rs/src/optimize.rs` and the BEM branch of `proply-rs/src/prop.rs`
 (ported from the legacy Python `proply`).  This is the `--bem` /
-`"bem": true` design mode; the coupled-vortex alternative is documented
+`"bem": true` design mode; the lifting-line alternative is documented
 in [LIFTING_LINE.md](LIFTING_LINE.md).
 
 ## 1. Idea
@@ -15,9 +15,7 @@ element is treated as a streamtube of the actuator-disk momentum balance
 (the momentum side).  The induced velocity that makes both sides agree
 is the operating state of the element:
 
-- each station's annulus is independent — no radial coupling through a
-  shared wake (that coupling is precisely what the lifting-line method
-  adds);
+- each station's annulus is independent, as in the lifting-line method;
 - finite-blade effects enter through an empirical Prandtl tip/hub loss
   factor (no trailed vortex system is computed);
 - airfoil polars (`cl(α, Re)`, `cd(α, Re)`) come from simulated XFOIL
@@ -27,9 +25,11 @@ is the operating state of the element:
   shape-preserving cubic (PCHIP); sweeps with a hole wider than 3° in the
   −4°…10° working range are rejected.  Lookups blend across Reynolds
   buckets, with an analytic fallback (flat plate plus the
-  thickness drag of a separated section) for failed sweeps and below Re ≈ 10k and
-  Ncrit 5 for the noisy low-Re buckets (Re ≤ 1e5).  `plate_mode` replaces
-  the polars with the analytic `cl = 2πα`, `cd = 1.28 |sin α|` (tests).
+  thickness drag of a separated section) for failed sweeps and below Re ≈ 10k.
+  Transition uses Ncrit 9 throughout (see [RESEARCH.md](RESEARCH.md)).
+  Sections are simulated with their blunt trailing edge, its share of the
+  chord rounded to a coarse grid (0, 1, 2, 3, 4, 6, 8, 12, 16, 20%).
+  `plate_mode` replaces the polars with the analytic `cl = 2πα`, `cd = 1.28 |sin α|` (tests).
 
 ## 2. Geometry and the annulus
 

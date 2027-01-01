@@ -1,4 +1,226 @@
 # CHANGES
+## 2027-01-02 — Fixes from the review of the thrust-design branch
+
+No gallery design changes.
+
+### proply-rs
+
+- **Stations that brake too hard no longer count as solved.**  Momentum theory ends at
+  `u_i = -u_0/2`; a station held there made the blade `converged` although its loads do
+  not balance.  Such a blade is now only `closed`, which still brackets the settling speed.
+- **A failed design leaves no old blade behind.**  It reported 0 N and 0 Nm beside the
+  blade and diagnostics of the design before.  A failed mechanical re-design puts the
+  earlier design's diagnostics back along with its blade.  With no blade at all, the
+  settling speed is left out instead of stopping the program.
+- **A good polar in the store is used even if `foil_cache.json.bad.json` lists it.**
+- Matching the exported blade's torque gets past offsets with no usable state.
+- BEM designs aim for the induced velocity of the air at their altitude.
+- No polars are simulated for speeds above Mach 0.97, where none are used, and a BEM
+  station that fails is not solved twice with the same result.
+- CST sections are simulated with exactly the weights their cache key names.
+- New checks: the committed gallery meets its torques within 0.1%, and
+  `experiments/helical-wake/wake_check.rs` fails when the mean power error is over 5%.
+
+### rust-foil
+
+- Repeated outline points are all dropped.  Three equal points, or a doubled end, stopped
+  the program.
+
+## 2027-01-02 — The design picks section thickness and camber for thrust
+
+### proply-rs
+
+- **Sections can be thicker than bending requires.**  The mechanical law only says how
+  thin a section may be, and the design always used that.  After the camber scan it now
+  tries minimum thicknesses up to 18% of the chord and cambers up to 6% (was 4%), in
+  steps of 3% and 2%, and keeps what gives more thrust.  `thickness_floor` is the lowest
+  it may go; a given `camber` is kept.  Without the mechanical law nothing changes.
+- **rotax_912_uls and turnigy_CA_120 reach their torque.**  Rotax gives 1,057 N at
+  335 Nm (was 926 N at 301), turnigy 129 N at 14.05 Nm (was 114 N at 13.0), with
+  sections at least 12% and 9% thick and 6% camber.
+- **Gallery** at the same torque: ntm_propdrive_28_36 gains 5.5%, dys_1806_2300kv 2.5%; the
+  others stay within 0.3%, as thin sections already suit them.
+- A carried-over design gets the stall limits of its new, thinner sections.  It kept those
+  of the thicker ones and could be loaded past its real maximum lift.
+- New in the summary: `stalled_stations`, the stations outboard of 0.3 R past maximum lift
+  at the design point.  It is 0 for the whole gallery.
+- Thicker blades are heavier: the design does not weigh that.
+- The first design of a prop needs more polars where the search moves (ntm_propdrive_28_36:
+  169 more, 5 minutes on two cores).  Later ones are about as fast as before.
+
+## 2027-01-02 — Sections are simulated with their blunt trailing edge
+
+### proply-rs
+
+- **Polars include the trailing-edge gap.**  They closed it, although it is 1-9% of
+  the chord at 0.75 R on the gallery props and up to 15% near the tip.  A gap of 4%
+  costs about 15% of a section's best lift/drag.  The gap is rounded to 0, 1, 2, 3, 4,
+  6, 8, 12, 16 or 20% of the chord.
+- **A blade short of the torque can beat one that meets it**, if its thrust makes up for
+  the penalty.  Before, any blade that met the torque won.  For turnigy_CA_120 that
+  picked a nearly stalled blade with 75 N over one with 115 N from 7% less torque.  A
+  blade that exceeds the torque still loses to any that does not.
+- **Gallery** at the same torque: ntm_propdrive_42_48_650kv loses 12% thrust, LD1510 9%,
+  ntm_propdrive_28_36 gains 10% and the others change by about 3% or less.  The gain comes
+  from the search finding a better blade, not from the edge.  rotax_912_uls and
+  turnigy_CA_120 still fall short of their torque, but reach 301 of 335 Nm (was 266) and
+  13.0 of 14.05 Nm (was 12.2).
+- LD1510's outer 15% rests on fallback data: sections as thick at the edge as anywhere
+  else cannot be simulated.  Its figures are uncertain.
+- **The first design of a prop takes about three times as long** (test_prop: 1,148 polars
+  instead of 305, 11 minutes instead of 3.5).  Later ones are as fast as before.
+- Against measured propellers little changes: power is off by 1.2% at rest and 4.3% in
+  forward flight (was 1.5% and 4.2%).
+- Old cache entries are ignored (`POLAR_VERSION` 5).
+
+## 2027-01-01 — `N_crit` 9 at every Reynolds number
+
+### proply-rs
+
+- **Polars up to Re 100,000 use `N_crit` 9, like those above.**  It was 5, because 9
+  did not converge.  It does now, and 5 gave 22% too little drag at Re 60,000-100,000
+  on wind-tunnel sections not used to choose the value; 9 is within 8%
+  ([RESEARCH.md](RESEARCH.md)).
+- **Closer to measured propellers, without a fitted drag factor**: power at the
+  measured thrust is off by 1.5% at rest and 4.2% in forward flight, against 7.4%
+  and 9.0% before (UIUC, 9 in, 23 cases at up to about 6,500 rpm).
+- **Predicted thrust falls at the same torque**: LD1510 by 9%, the other small and
+  slow props by 0-5%.  The earlier figures were too good.  rotax_912_uls, silly_plane
+  and turnigy_CA_120 work above Re 100,000 and do not change.
+- **Shedding load no longer makes stations brake.**  The search lowers all attack
+  angles together; each station now stops at its section's zero lift, as it already
+  did at maximum lift.  Before, the stations of the smallest angles pushed backwards
+  and the blade was rejected.  With the new polars that left ntm_propdrive_42_48_650kv
+  at 150% of its torque; it now meets it, with 1.6% more thrust than before.
+- Old cache entries are ignored (`POLAR_VERSION` 4), so the first run of each prop
+  takes much longer.
+
+### Research
+
+- `RESEARCH.md` experiments 1 and 2: choosing `N_crit` on sections, and the 5 in and
+  9 in DA4002.  Missing power still grows with speed or blade size.
+
+## 2027-01-01 — Independent annuli with Prandtl's tip loss
+
+### proply-rs
+
+Proposals 3a and 3b of [PROPOSALS.md](PROPOSALS.md), done together.
+
+- **The lifting line has no fitted constant.**  Each station is an annulus that
+  balances axial and angular momentum, with Prandtl's tip-loss factor on both.
+  It replaces a stack of vortex rings whose constant made the induced velocity
+  depend on the number of stations.  Thrust and torque at 24 and 40 stations are
+  now within 1% of 160.
+- **Checked against measured propellers** (UIUC, 9 in, 2-4 blades): power at the
+  measured thrust is off by 1.6% at rest and 3.2% in forward flight, against 4.9%
+  and 3.9% before.  This is with the section drag raised by 40%, which proply does
+  not do: without it every model needs about 10% too little power in forward
+  flight.  [RESEARCH.md](RESEARCH.md) sets out that question.
+- **Predicted hover thrust is higher** at the same torque: 10-18% for
+  dji_phantom3, dys_1806, dys_2814, multistar_1704 and test_prop.  This is mostly
+  the old model's excess induction going away, not a better blade.  Cruise props
+  change by -4% to +3%.
+- The flow is solved one station at a time by bracketing, so a blade has one
+  solution.  The starting guesses, and the second verification from another
+  starting point, are gone.
+
+### experiments
+
+- `helical-wake`: wake models against measured propellers, including a helical
+  vortex wake, which was worse in hover.
+- `section-drag`: rust-foil and XFOIL against measured section drag.
+
+## 2027-01-01 — Altitude, tip Mach number and the motor's settling speed
+
+### proply-rs
+
+Proposal 5a of [PROPOSALS.md](PROPOSALS.md).  Sea-level designs are unchanged,
+apart from silly_plane, whose tips are near the speed of sound.
+
+- **`altitude` is used**: density, viscosity and speed of sound follow the
+  standard atmosphere up to 11 km.  It was accepted and ignored.
+- The speed of sound at sea level is 340.3 m/s (it was 330).
+- **The YAML reports `tip_mach`**, with a warning above 0.7: the section model
+  has no compressibility.  silly_plane runs at Mach 1.02, so its predicted
+  thrust is not to be trusted.
+- **A blade that misses its torque gets a `settling_rpm`**: where the motor, at
+  full voltage, and the blade deliver the same torque (turnigy_CA_120: 2997 rpm
+  against a design 2975).
+- `Motor::get_rpm` takes the voltage and allows for the winding resistance and
+  the no-load current.  The Python's does not, so the golden test no longer
+  compares it.
+
+## 2027-01-01 — Polars that failed are simulated; the rest are filled in
+
+Proposal 4 of [PROPOSALS.md](PROPOSALS.md).  98.5% of 408 polars up to 16%
+thick, between Re 50k and 2 million, are now usable.
+
+### rust-foil
+
+- **Outlines with a doubled leading-edge point work.**  The spline crossed the
+  double point and gave NaN, so no section with 4% camber and 13% thickness or
+  more had a polar.
+- **The last trailing-edge point is kept.**  It was dropped from every section
+  (about 1% on lift).
+
+### proply-rs
+
+- **The trailing edge closes without a kink**: both surfaces taper to the
+  common end point.
+- **Sweeps run outwards from zero lift**, restart the boundary layer after a
+  failed point and stop after six failures in a row.  They started in deep
+  negative stall.  Sections that fail on 42 points per side are tried on 70
+  and 55.
+- **The drag floor follows laminar friction** (`cd_floor`) and drops single
+  points.  The fixed 0.004 rejected good thin sections above Re 1 million and
+  let false solutions through at Re 100k.
+- **Polars that still fail are filled in** from the same section at nearby
+  Reynolds numbers, up to 16% thick.  The YAML reports the share of the thrust
+  that rests on simulated polars (`simulated_polars_percent`): 59% for
+  rotax_912_uls, 71% for flywoo, 85-100% for the others.
+- **Sections 45% thick or more are not simulated** (the limit was 70%): none of
+  1140 gave a usable polar.
+- **A root station may lift slightly the wrong way**, up to 2% of the peak
+  circulation.  Any negative value used to rule the whole blade out.
+- At the design torque, ntm_propdrive_42_48_650kv gains 6.8%, silly_plane 4.1%
+  and dji_phantom3 3.7%; the others that meet their torque stay within 0.5%.
+- turnigy_CA_120 now warns that it absorbs 86% of its torque, with its chord at
+  the cap and its sections at maximum lift.  The earlier blade met the torque
+  with flat-plate drag.  rotax_912_uls absorbs 79%.
+- Old cache entries are ignored (`POLAR_VERSION` 3), so the first run of each
+  prop simulates its polars again and takes much longer.
+
+## 2027-01-01 — The optimiser ranks designs by thrust at a tightly matched torque
+
+### proply-rs
+
+Proposal 2 of [PROPOSALS.md](PROPOSALS.md).  No gallery prop loses more than
+0.3% of its thrust at the same torque; most gain 0.1-4.6%.
+
+- **The score is thrust against the ideal disk** (`design_score`), less 1.5
+  times the relative torque error.  It was `1000*err - thrust` in newtons, so
+  a 1% torque error outweighed the whole thrust of a small prop, and blades
+  short of the torque were ranked by torque alone.
+- **Torque is matched to 0.2%** with Brent's method; trials were accepted at
+  up to 3%.  A target that cannot be reached is reported as such, with the
+  closest usable state, and any design that meets its torque beats any that
+  does not.
+- **Stations stop at their section's maximum lift**, not at a fixed 0.12 rad
+  over the best-L/D angle.  Past the stall the section model turns into a flat
+  plate, which never stalls, so designs could lean on lift that is not there.
+- **The search starts inside its bounds**, and from a mid-range chord as well
+  as the full one.  Three of its four starting points were out of bounds.
+- **Trials without a usable state are graded** by how far off they are.  They
+  all scored the same.
+- **The exported chord keeps to its cap.**  A blade short of its torque was
+  exported with up to twice its chord, whatever `tip_chord` said.
+- ntm_propdrive_42_48_650kv absorbs its design torque (it was at 350% of it,
+  with a warning).  rotax_912_uls makes 920 N from 274 N m where it made 826 N
+  from 335 N m with stalled sections; it now warns that its 6% thick sections
+  cannot absorb the full torque within the chord cap.
+- Designs are faster with warm polars, apart from rotax_912_uls (24 s, was
+  18 s).
+
 ## 2026-12-31 — Section-model corrections and input validation
 
 ### proply-rs

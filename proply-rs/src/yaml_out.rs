@@ -11,7 +11,6 @@
 use serde::Serialize;
 
 use crate::foil::{FoilFamily, FoilLike};
-use crate::lift_line::RHO;
 use crate::optimize::rpm2omega;
 use crate::prop::Prop;
 
@@ -31,7 +30,7 @@ pub struct MotorInfo {
 /// One blade station, hub -> tip.  The induction-dependent fields (induced
 /// velocity and the element loads) are emitted only for BEM designs: that
 /// design loop leaves the converged induction on the elements, while the
-/// lifting-line loop solves the coupled system internally and reports only
+/// lifting-line loop solves the flow internally and reports only
 /// the totals.
 #[derive(Debug, Serialize)]
 #[allow(non_snake_case)] // r/R is the standard propeller notation
@@ -99,6 +98,23 @@ struct Performance {
     /// the ideal actuator disk.
     figure_of_merit: f64,
     tip_speed_mps: f64,
+    /// Helical tip Mach number (forward speed included).
+    tip_mach: f64,
+    /// Where the motor at full voltage and the finished blade deliver the same
+    /// torque, for a blade that misses its design torque.  Lifting-line designs
+    /// only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settling_rpm: Option<f64>,
+    /// Percentage of the thrust computed from the sections' own simulated
+    /// polars; the rest rests on polars filled in from other Reynolds
+    /// numbers, or on the flat plate.  The Reynolds numbers are those of the
+    /// undisturbed speed, without the induced one.  Lifting-line designs only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulated_polars_percent: Option<f64>,
+    /// Stations outboard of 0.3 R that run past maximum lift at the design
+    /// point.  Lifting-line designs only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stalled_stations: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,6 +154,7 @@ pub fn summary(
     thrust: f64,
     torque: f64,
     motor: &MotorInfo,
+    settling_rpm: Option<f64>,
     warning: Option<&str>,
 ) -> String {
     let param = &p.param;
@@ -183,7 +200,7 @@ pub fn summary(
         0.0
     };
     let fom = if shaft_power > 0.0 {
-        thrust.powf(1.5) / ((2.0 * RHO * param.area()).sqrt() * shaft_power)
+        thrust.powf(1.5) / ((2.0 * param.air().rho * param.area()).sqrt() * shaft_power)
     } else {
         0.0
     };
@@ -237,6 +254,12 @@ pub fn summary(
             propulsive_efficiency: r6(eta_prop),
             figure_of_merit: r6(fom),
             tip_speed_mps: r6(omega * param.radius),
+            tip_mach: (1.0e3 * p.tip_mach(rpm)).round() / 1.0e3,
+            settling_rpm: settling_rpm.map(f64::round),
+            simulated_polars_percent: p
+                .simulated_thrust_share
+                .map(|share| (1000.0 * share).round() / 10.0),
+            stalled_stations: p.stalled_stations,
         },
         sections,
     };
@@ -303,7 +326,7 @@ mod tests {
     #[test]
     fn bem_summary_parses_with_expected_content() {
         let p = synthetic_prop();
-        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None);
+        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None, None);
         let y: serde_yaml::Value = serde_yaml::from_str(&text).expect("valid yaml");
 
         assert_eq!(y["name"], "hello world");
@@ -362,7 +385,7 @@ mod tests {
         // The summary names the active thickness law and, for the mechanical
         // law, the predicted tip deflection it was sized to close on.
         let mut p = synthetic_prop();
-        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None);
+        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None, None);
         let y: serde_yaml::Value = serde_yaml::from_str(&text).expect("valid yaml");
         assert_eq!(y["design"]["thickness_law"], "geometric");
         assert!(y["design"].get("tip_deflection_mm").is_none());
@@ -374,7 +397,7 @@ mod tests {
             0.06,
         ));
         p.mech_tip_deflection = Some(0.0034);
-        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None);
+        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None, None);
         let y: serde_yaml::Value = serde_yaml::from_str(&text).expect("valid yaml");
         assert_eq!(y["design"]["thickness_law"], "mechanical");
         assert_eq!(y["design"]["tip_deflection_mm"], r6(3.4));
@@ -383,7 +406,7 @@ mod tests {
     #[test]
     fn lifting_line_sections_omit_induction_fields() {        let mut p = synthetic_prop();
         p.param.lifting_line = true;
-        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None);
+        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None, None);
         let y: serde_yaml::Value = serde_yaml::from_str(&text).expect("valid yaml");
 
         assert_eq!(y["design"]["mode"], "lifting-line");
@@ -405,7 +428,7 @@ mod tests {
     fn warning_is_emitted_when_the_operating_point_was_not_reached() {
         let p = synthetic_prop();
         let w = "design torque 0.0500 Nm not achievable: the closest design absorbs 0.0000 Nm (100.0% of the target) at 0.00 N thrust; 0/4 BEM stations converged";
-        let text = summary(&p, 5000.0, 0.0, 0.0, &motor_info(), Some(w));
+        let text = summary(&p, 5000.0, 0.0, 0.0, &motor_info(), None, Some(w));
         let y: serde_yaml::Value = serde_yaml::from_str(&text).expect("valid yaml");
         assert_eq!(y["warning"], w);
         // The performance block still reports the closest design's numbers.
@@ -418,7 +441,7 @@ mod tests {
         let mut p = synthetic_prop();
         p.param.forward_airspeed = 0.0;
         // Hover (u_0 = 0): propulsive efficiency is zero, FoM positive.
-        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None);
+        let text = summary(&p, 5000.0, 2.25, 0.05, &motor_info(), None, None);
         let y: serde_yaml::Value = serde_yaml::from_str(&text).expect("valid yaml");
         assert_eq!(y["performance"]["propulsive_efficiency"], 0.0);
         assert!(y["performance"]["figure_of_merit"].as_f64().unwrap() > 0.0);
@@ -426,7 +449,7 @@ mod tests {
         // Forward flight: eta = T u_0 / P.
         let mut p2 = synthetic_prop();
         p2.param.forward_airspeed = 10.0;
-        let text = summary(&p2, 5000.0, 2.25, 0.05, &motor_info(), None);
+        let text = summary(&p2, 5000.0, 2.25, 0.05, &motor_info(), None, None);
         let y: serde_yaml::Value = serde_yaml::from_str(&text).expect("valid yaml");
         let omega = rpm2omega(5000.0);
         let want = r6(2.25 * 10.0 / (0.05 * omega));

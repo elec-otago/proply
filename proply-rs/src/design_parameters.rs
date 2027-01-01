@@ -278,6 +278,9 @@ impl DesignParameters {
             )
         })?;
         positive("tip_chord", self.tip_chord)?;
+        check((-1000.0..=crate::air::ALTITUDE_MAX).contains(&self.altitude), || {
+            format!("altitude must be between -1000 and {} m (got {})", crate::air::ALTITUDE_MAX, self.altitude)
+        })?;
         not_negative("trailing_edge", self.trailing_edge)?;
         not_negative("forward_airspeed", self.forward_airspeed)?;
         check(self.scimitar_percent.is_finite(), || {
@@ -354,6 +357,23 @@ impl DesignParameters {
     /// [`DesignParameters::element_count`]).
     pub fn radial_steps(&self) -> usize {
         (self.radius / self.element_width()) as usize
+    }
+
+    /// The air at the design's `altitude`.
+    pub fn air(&self) -> crate::air::Air {
+        crate::air::Air::at_altitude(self.altitude)
+    }
+
+    /// The electric motor, `None` for a design that gives its operating point
+    /// (`motor_torque` + `motor_RPM`) itself.
+    pub fn electric_motor(&self) -> Option<crate::motor::Motor> {
+        (self.motor_torque.is_none() || self.motor_RPM.is_none()).then(|| {
+            crate::motor::Motor::new(
+                self.motor_Kv,
+                self.motor_no_load_current,
+                self.motor_winding_resistance,
+            )
+        })
     }
 
     /// Disc area (kept for parity with the Python `area()` method).

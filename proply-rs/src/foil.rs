@@ -26,6 +26,22 @@ pub(crate) fn polar_grid_thickness(t: f64) -> f64 {
     polar_grid(t).max(0.01)
 }
 
+/// The trailing-edge gaps (fraction of chord) polars are simulated with.  The
+/// gap is a fixed length, so its share changes with every chord the design
+/// tries: a finer grid would multiply the polars.  One step costs a few
+/// percent of the best lift/drag.
+const POLAR_GAPS: [f64; 10] = [0.0, 0.01, 0.02, 0.03, 0.04, 0.06, 0.08, 0.12, 0.16, 0.20];
+
+/// The [`POLAR_GAPS`] value nearest to `gap` that a section of thickness `t`
+/// (on the polar grid) can have.
+pub(crate) fn polar_grid_gap(gap: f64, t: f64) -> f64 {
+    POLAR_GAPS
+        .into_iter()
+        .filter(|g| *g <= t + 1.0e-9)
+        .min_by(|a, b| (a - gap).abs().total_cmp(&(b - gap).abs()))
+        .unwrap_or(0.0)
+}
+
 /// A foil: chord (m), thickness (fraction of chord) and trailing-edge gap
 /// (fraction of the *current* chord; the gap itself is a fixed length, see
 /// [`Foil::set_trailing_edge`]).  The thickness is never less than the gap
@@ -95,9 +111,9 @@ impl Foil {
         v * self.chord / NU_AIR
     }
 
-    /// Mach number at velocity `v` (speed of sound 330 m/s, as in the Python).
+    /// Mach number at velocity `v` at sea level.
     pub fn mach(&self, v: f64) -> f64 {
-        v / 330.0
+        v / crate::air::SOUND_0
     }
 
     /// Dynamic-pressure term: 0.5 rho v^2 chord.
@@ -237,17 +253,20 @@ impl Default for SectionShape {
 pub trait FoilLike {
     fn chord(&self) -> f64;
     fn thickness(&self) -> f64;
+    /// The trailing-edge gap as a fraction of the chord.
+    fn trailing_edge(&self) -> f64;
     fn modify_chord(&mut self, c: f64);
     fn set_trailing_edge(&mut self, te: f64);
     /// Identifies the section [`FoilLike::polar_section`] returns: the polar
-    /// cache key.  Independent of the chord and of the trailing-edge gap.
+    /// cache key.  The chord enters only through the trailing-edge gap's
+    /// share of it ([`polar_grid_gap`]).
     fn hash(&self) -> String;
     /// The section whose polar stands for this foil: every foil with the
     /// same [`FoilLike::hash`] returns the same shape, so a cached polar
     /// does not depend on which of them was simulated first.  The
-    /// trailing-edge gap is left out (the polar is computed with a closed
-    /// trailing edge anyway, and the gap/chord ratio changes with chord).
-    /// Always at unit chord: XFOIL normalizes the section itself, but the
+    /// trailing-edge gap is included, on its own coarse grid
+    /// ([`polar_grid_gap`]): at 4% of chord it costs 15% of the best
+    /// lift/drag (RESEARCH.md, experiment 3).  Always at unit chord: XFOIL normalizes the section itself, but the
     /// rounding left by the caller's chord is enough to change which points
     /// of a marginal sweep converge.
     fn polar_section(&self) -> Self
@@ -326,6 +345,9 @@ impl FoilLike for Foil {
     fn thickness(&self) -> f64 {
         self.thickness
     }
+    fn trailing_edge(&self) -> f64 {
+        self.trailing_edge
+    }
     fn modify_chord(&mut self, c: f64) {
         Foil::modify_chord(self, c);
     }
@@ -365,6 +387,9 @@ impl FoilLike for Naca4 {
     fn thickness(&self) -> f64 {
         self.base.thickness
     }
+    fn trailing_edge(&self) -> f64 {
+        self.base.trailing_edge
+    }
     fn modify_chord(&mut self, c: f64) {
         self.base.modify_chord(c);
     }
@@ -375,12 +400,10 @@ impl FoilLike for Naca4 {
         Naca4::hash(self)
     }
     fn polar_section(&self) -> Self {
-        Naca4::new(
-            1.0,
-            polar_grid_thickness(self.base.thickness),
-            polar_grid(self.m),
-            polar_grid(self.p),
-        )
+        let t = polar_grid_thickness(self.base.thickness);
+        let mut s = Naca4::new(1.0, t, polar_grid(self.m), polar_grid(self.p));
+        s.base.set_trailing_edge(polar_grid_gap(self.base.trailing_edge, t));
+        s
     }
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         Naca4::get_shape_points(self, n)
@@ -439,10 +462,11 @@ impl Naca4 {
     }
 
     /// The polar cache key: camber, camber position and thickness on the
-    /// 0.01 grid — the parameters of [`FoilLike::polar_section`].
+    /// 0.01 grid, and the trailing-edge gap — the parameters of [`FoilLike::polar_section`].
     pub fn hash(&self) -> String {
         let s = self.polar_section();
-        format!("{:5.2},{:5.2},{:5.2}", s.m, s.p, s.base.thickness)
+        let gap = s.base.trailing_edge;
+        format!("{:5.2},{:5.2},{:5.2},{:5.2}", s.m, s.p, s.base.thickness, gap)
     }
 
     /// Shape points scaled by chord; NACA report 460 with cosine spacing.
@@ -639,8 +663,8 @@ impl Cst {
         self.params.leading_edge_weight * Self::lem_max(&self.params)
     }
 
-    /// Hash of the unit-chord shape: all parameters at 6 decimals, without
-    /// the trailing-edge gap (see [`FoilLike::polar_section`]).
+    /// Hash of the unit-chord shape: all parameters at 6 decimals, and the
+    /// trailing-edge gap on its grid (see [`FoilLike::polar_section`]).
     /// Chord-independent, so a chord scale change reuses the same cached
     /// polar for the same Reynolds bucket.
     pub fn hash(&self) -> String {
@@ -654,8 +678,11 @@ impl Cst {
             s.push_str(&format!("{:.6},", w));
         }
         s.push_str(&format!(
-            "{:.6},{:.6},{:.6}",
-            self.params.leading_edge_weight, self.params.n1, self.params.n2
+            "{:.6},{:.6},{:.6},{:.2}",
+            self.params.leading_edge_weight,
+            self.params.n1,
+            self.params.n2,
+            polar_grid_gap(self.base.trailing_edge, self.base.thickness)
         ));
         s
     }
@@ -693,6 +720,9 @@ impl FoilLike for Cst {
     fn thickness(&self) -> f64 {
         self.base.thickness
     }
+    fn trailing_edge(&self) -> f64 {
+        self.base.trailing_edge
+    }
     fn modify_chord(&mut self, c: f64) {
         let t = self.base.thickness;
         self.base.modify_chord(c);
@@ -707,11 +737,21 @@ impl FoilLike for Cst {
         Cst::hash(self)
     }
     fn polar_section(&self) -> Self {
-        // Keep the current thickness: without its gap the section would
+        // Keep the current thickness: with a smaller gap the section would
         // fall back to the design thickness.
+        let t = self.base.thickness;
         let mut s = self.clone();
-        s.base = Foil::new(1.0, self.base.thickness);
-        s.params.te_thickness = 0.0;
+        s.base = Foil::new(1.0, t);
+        s.set_trailing_edge(polar_grid_gap(self.base.trailing_edge, t));
+        // The shape exactly as the hash names it.
+        let p = &mut s.params;
+        for w in p.upper_weights.iter_mut().chain(p.lower_weights.iter_mut()).chain([
+            &mut p.leading_edge_weight,
+            &mut p.n1,
+            &mut p.n2,
+        ]) {
+            *w = (*w * 1.0e6).round() / 1.0e6;
+        }
         s
     }
     fn get_shape_points(&self, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
@@ -799,6 +839,13 @@ impl FoilLike for FoilFamily {
             FoilFamily::Naca4(n) => n.thickness(),
             FoilFamily::Cst(c) => c.thickness(),
             FoilFamily::Arad(a) => a.thickness(),
+        }
+    }
+    fn trailing_edge(&self) -> f64 {
+        match self {
+            FoilFamily::Naca4(n) => n.trailing_edge(),
+            FoilFamily::Cst(c) => c.trailing_edge(),
+            FoilFamily::Arad(a) => a.trailing_edge(),
         }
     }
     fn modify_chord(&mut self, c: f64) {
@@ -949,10 +996,43 @@ mod tests {
         }
         check(Naca4::new(0.02, 0.0951, 0.04, 0.4), Naca4::new(0.013, 0.1049, 0.04, 0.4));
         check(Arad::new(0.02, 0.0951), Arad::new(0.013, 0.1049));
-        // The trailing-edge gap is not part of the polar.
-        let mut gap = Cst::default(0.02);
-        gap.set_trailing_edge(0.0005);
-        check(gap, Cst::default(0.013));
+        // Gaps of 2.5% and 3.3% of the chord share a grid value.
+        fn gap<F: FoilLike>(mut f: F, te: f64) -> F {
+            f.set_trailing_edge(te);
+            f
+        }
+        check(
+            gap(Naca4::new(0.02, 0.10, 0.04, 0.4), 0.00052),
+            gap(Naca4::new(0.01, 0.10, 0.04, 0.4), 0.00033),
+        );
+        check(gap(Arad::new(0.02, 0.10), 0.00052), gap(Arad::new(0.01, 0.10), 0.00033));
+        check(gap(Cst::default(0.02), 0.00052), gap(Cst::default(0.01), 0.00033));
+        // CST weights are hashed at 6 decimals.
+        let mut nudged = Cst::default(0.02);
+        nudged.params.upper_weights[2] += 1.0e-8;
+        nudged.params.leading_edge_weight += 1.0e-8;
+        check(Cst::default(0.02), nudged);
+    }
+
+    #[test]
+    fn polars_follow_the_trailing_edge_gap() {
+        fn check<F: FoilLike>(mut f: F) {
+            let closed = f.hash();
+            f.set_trailing_edge(0.0002); // 1% of the chord
+            assert_ne!(f.hash(), closed);
+            assert!((f.polar_section().trailing_edge() - 0.01).abs() < 1.0e-12);
+            // The same length on half the chord is twice the share.
+            f.modify_chord(0.01);
+            assert!((f.polar_section().trailing_edge() - 0.02).abs() < 1.0e-12);
+            f.set_trailing_edge(1.0e-6);
+            assert_eq!(f.hash(), closed);
+        }
+        check(Naca4::new(0.02, 0.10, 0.02, 0.4));
+        check(Arad::new(0.02, 0.10));
+        check(Cst::default(0.02));
+        // Never thicker than the section, and never beyond the grid.
+        assert_eq!(polar_grid_gap(0.055, 0.05), 0.04);
+        assert_eq!(polar_grid_gap(0.50, 0.50), 0.20);
     }
 
     #[test]

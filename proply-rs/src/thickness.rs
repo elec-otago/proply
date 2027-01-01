@@ -97,6 +97,11 @@ impl StiffnessLaw {
         }
     }
 
+    /// The same law with another minimum thickness/chord.
+    pub fn with_floor(&self, floor: f64) -> Self {
+        Self { floor, ..self.clone() }
+    }
+
     /// The thickness/chord a section of chord `c` needs at radius `r`, not
     /// below the floor.  Above 1 no section of this chord is stiff enough
     /// (see [`StiffnessLaw::min_chord`]).
