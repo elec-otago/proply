@@ -226,8 +226,8 @@ cargo run --release -p proply-rs -- --lifting-line [--ar 5] [--chord-spline-n 5]
 
 Against measured 9 in propellers the power at a given thrust is off by 1.5% at
 rest and 4.2% in forward flight at about 5,000 rpm (mean error 3% too little).
-Slower and smaller propellers do worse, and the error grows with speed or blade
-size for a reason not yet known: see [RESEARCH.md](../RESEARCH.md).
+Slower and smaller propellers do worse, because the simulated drag falls too fast
+with Reynolds number below 100,000, and the polars ignore the blunt trailing edge: see [RESEARCH.md](../RESEARCH.md).
 
 Remaining caveats: the design loop caps the attack-angle offset
 (`da ≤ 0.12 rad`) so the blade stays out of deep stall; thrust rises with

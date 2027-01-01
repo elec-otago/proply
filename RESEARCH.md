@@ -86,15 +86,16 @@ simulated drag falls faster with Reynolds number than the measured drag does.  A
 1.23 and 1.49 at 61,000, and 1.05 and 1.21 at 101,000.  That is only 2-3 points
 per case.
 
-**6. Speed or blade size matters besides Reynolds number** (experiment 2).
+**6. The remaining error follows Reynolds number and loading, not speed or size**
+(experiment 4, which replaces the reading of experiment 2).
 
 ## Possible causes
 
 | | Cause | For | Against |
 |---|---|---|---|
 | A | `N_crit` too low | **Confirmed on held-out sections** (experiment 1) | Leaves the trend with speed |
-| B | XFOIL's bubble model has the wrong Reynolds trend | Point 5; one E387 study finds the computed bubble too small and the drag too low at Re 60,000 [3] | The average at 61,000 is not too low with `N_crit` 9; Reynolds number alone does not explain the trend (experiment 2) |
-| C | The blades differ from the section: 3D-printed surface, trailing edge 0.75% of chord thick | The thickness is in the published outline [1]; proply's polars close the trailing edge | Roughness at Re 6,500 *lowered* power by 5% [4] |
+| B | XFOIL's bubble model has the wrong Reynolds trend | Point 5; one E387 study finds the computed bubble too small and the drag too low at Re 60,000 [3] | The average at 61,000 is not too low with `N_crit` 9; **now the best supported**: sections and propellers show the same trend (experiment 4) |
+| C | The blades differ from the section: 3D-printed surface, trailing edge 1.1% of chord thick | The thickness is in the published outline [1]; proply's polars close the trailing edge | Roughness at Re 6,500 *lowered* power by 5% [4]; the blunt edge changes the drag by under 8% at most of their Reynolds numbers (experiment 3) |
 | D | The blades twist or bend under load | Grows with speed | Changes thrust more than power at a given thrust; the pitch needed to match the thrust does not grow with speed |
 | E | Rotation changes the boundary layer | Known for stalled inboard sections | Cruise sections are not stalled |
 | F | Torque measurement error | Torque is small (the shortfall is 1-3 mN m) | It is not a constant offset: it triples from 3,000 to 5,000 rpm; nor a constant share (experiment 2) |
@@ -102,7 +103,7 @@ per case.
 ## Experiments
 
 In order; each is cheap compared with the next.  The scripts of 1-3 exist in
-`experiments/section-drag` and `experiments/helical-wake`.  1 and 2 are done; their
+`experiments/section-drag` and `experiments/helical-wake`.  1 to 4 are done; their
 results follow the list.
 
 1. **Choose `N_crit` on sections alone.**  Run 7, 8 and 9 on the 15 sections, then
@@ -114,7 +115,7 @@ results follow the list.
    number the small one turns about three times as fast.  If the error follows
    Reynolds number, the cause is the boundary layer (A, B); if it follows speed or
    load, it is D or F.  *This is the most informative test.*
-3. **Blunt trailing edge.**  Simulate SDA1075 with its real 0.75% trailing edge.
+3. **Blunt trailing edge.**  Simulate SDA1075 with its real blunt trailing edge.
    *Settles half of C.*
 4. **Propellers not used so far.**  Repeat with other UIUC blades of known section,
    to see whether the answer holds beyond one airfoil.
@@ -146,7 +147,7 @@ by proply's own rule at 5, 7, 8 or 9 when its retries are allowed.  None was und
 thick.  What designs would notice at 9 instead of 5: median drag at a lift
 coefficient of 0.5 up by 43%, best lift/drag down by 6%, maximum lift unchanged.
 
-### Result 2: Reynolds number is not the whole trend
+### Result 2: Reynolds number is not the whole trend (superseded by result 4)
 
 Missing power over computed profile power, on the 84 DA4002 runs solved at 5, 7 and 8:
 
@@ -175,7 +176,64 @@ Missing power over computed profile power, on the 84 DA4002 runs solved at 5, 7 
   support 9 below about 30,000.  proply simulates no polars there, but its lowest
   one is at 30,000.
 
-Next are experiments 3 and 4.
+### Result 3: the blunt edge is not the cause, but it matters for proply's blades
+
+The published SDA1075 is 1.1% of chord thick at the trailing edge (0.005 in on the 5 in
+blade), not 0.75% as stated here before.  Blunt against closed, its drag is 3-8% lower at
+Re 37,000-47,000 and 2-8% higher above 70,000, at lift coefficients of 0.3-0.5.  Near
+Re 25,000-30,000 the lift curve steepens earlier, and the drag at a given lift drops by up
+to 26%.  XFOIL 6.99 agrees.  Over all propellers below, the mean error moves from 11.3% to
+10.2%.
+
+proply's own blades are far blunter than that, and its polars close the edge.  At
+0.75 R the gallery has 0.7-9.4% of chord, near the tip up to 15% (LD1510).  A section with
+4.7% (SDA1100) loses 15-17% of its best lift/drag at Re 90,000-176,000 and 7% at 58,000,
+and gains lift at 30,000.  So small gallery props are predicted for sections they do not have.
+
+### Result 4: four blade families agree on Reynolds number
+
+Every UIUC propeller whose section is published: DA4002, DA4022 and DA4052 (SDA
+sections) and NR640 (Clark Y, 8-37% thick), 5 and 9 in, 2-4 blades, 2,000-10,000 rpm.
+454 cases, `N_crit` 9, blunt edges (1% assumed for NR640, whose edge is not published),
+mean power error at the measured thrust:
+
+| | 9 in | 5 in |
+|---|---|---|
+| DA4002 | 5.7% | 10.6% |
+| DA4022 | 5.2% | 19.5% |
+| DA4052 | 6.7% | 20.3% |
+| NR640 | 6.3% | 10.9% |
+
+- 388 cases have a solution.  Mean error 10.2%; above Re 30,000 it is 5.0%, with a mean
+  of +1.5%.  Below, far too much power is predicted.  (That is this experiment's own
+  simulation: proply simulates nothing below 30,000 and blends into a flat plate.)
+- **The answer holds for another section**: NR640 behaves like the others in 9 in.
+- **The trend is Reynolds number.**  The NR640 in 5 in reaches 66 m/s at low Reynolds
+  number, which the DA4002 could not show.  Above Re 25,000 the missing power rises by
+  54% of profile power per factor e in Reynolds number (95% interval 43 to 64) and by 0%
+  (-13 to 13) in speed, with loading and blade family allowed for.  With closed edges or
+  `N_crit` 7 it is 39-53% and 2-5%.  Size adds nothing either.  If loading and family
+  are left out, some fits keep a small speed effect.  This makes causes D and F unlikely.
+- **Loading matters too** at `N_crit` 9: lightly loaded blades need more power than
+  predicted, heavily loaded ones less.  At `N_crit` 7 this is mostly gone.
+- **Wind-tunnel sections show the same trend.**  Below Re 101,000, measured over simulated
+  drag rises by 23% per factor e (14 to 31, 23 sections); from 61,000 to 302,000 it rises
+  by only 2% (-2 to 6).  So XFOIL's boundary layer explains roughly half of the propellers' trend.
+
+A correction from sections alone (measured over simulated: 0.71 at 39,000, 0.95 at 61,000,
+1.09 at 101,000, 1.04-1.06 above) was tried on the propellers without fitting.  It cuts the
+DA4002's spread between 2,000 and 5,000 rpm from 18 to 3 points, and the 9 in error from
+7.1% to 6.0% (closed edges), but above Re 30,000 it gains nothing (5.6% to 5.8%) and makes
+NR640 need 6-10% too little power.  Its effect comes from the value at 39,000, which rests on two sections.
+Without that value almost nothing changes.  **Not adopted.**
+
+What would settle it, in order:
+
+1. Simulate proply's sections with their real trailing edge.  This is known geometry, not
+   a correction, and it changes the small gallery props most.  It needs the edge in the
+   polar cache key, and the convergence of blunt sections at low Re checked.
+2. More measured sections at Re 30,000-60,000.  The three volumes used here have three
+   sections there; UIUC volume 5 and SoarTech 8 should have more.
 
 ## Candidate models
 
@@ -183,7 +241,8 @@ Next are experiments 3 and 4.
    practice, no fitting to propellers, and no jump at 100,000.  Experiment 1 supports
    it on drag and on convergence.  It does not remove the trend with speed.
 2. **The same, plus a drag correction by Reynolds number** taken from the measured
-   sections, never from propellers.  Only if experiment 1 confirms point 5.
+   sections, never from propellers.  Tried in experiment 4: right direction, but it rests on
+   two sections at Re 39,000.  Needs more data first.
 3. **A surface setting** (smooth or as printed) that lowers `N_crit` or trips the
    flow.  Only if experiment 5 shows a difference.
 
@@ -203,8 +262,9 @@ Any of these changes every stored polar (`POLAR_VERSION`) and every design.
 Status on 2027-01-01, with `N_crit` 9: the section criterion holds on the held-out
 sections, but those were also used to choose the value.  For propellers, the Rust
 model is within 4.2% on the 18 forward-flight cases at about 5,000 rpm (`wake_check.rs`),
-but over all speeds and both sizes the mean error is 6.4% and the trend is 16 points.
-So neither is settled.
+and over four blade families the mean error above Re 30,000 is 5.0% with blunt edges and
+5.6% with closed ones, as proply has them.  The trend of up to 18 points with speed
+remains.  So neither is settled.
 
 Until then, comparisons between designs at similar Reynolds numbers are more
 trustworthy than absolute power or efficiency.

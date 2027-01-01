@@ -48,6 +48,7 @@ old lifting line has 4.9% on the same 4.
 | `missing_power.py DATA POLARS` | how the missing power varies with speed and blade |
 | `twins.py DATA9 DATA5` | the 5 in and 9 in DA4002 at equal Reynolds number, no model |
 | `twin_power.py DATA9 DATA5 name=POLARS...`, `twin_fit.py DIR` | missing power of both against Reynolds number and speed (polars from `../section-drag/section_polar.rs`) |
+| `known_sections.py`, `error_trends.py` | every UIUC propeller of published section, and what the error follows |
 | `compare.py`, `sens.py` | first comparison, at the nominal twist (`UIUC` and `POLARS` in the environment) |
 | `wake_check.rs` | the Rust lifting line on the same cases, and the polar export; copy to `proply-rs/examples` |
 
