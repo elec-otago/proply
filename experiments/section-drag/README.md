@@ -12,4 +12,6 @@ not copied here.
 | `section_polar.rs` | rust-foil polars; copy to `proply-rs/examples` to build |
 | `xfoil_polar.py` | the same from XFOIL.  Debian's build stops on harmless floating-point exceptions: preload `nofpe.c` built as a shared library |
 | `naca.py`, `converged.py` | twelve NACA outlines (into `conv/o`), and the share of angles that converged (from `conv/n5.csv`, `n7`, `n9`) |
+| `held_out.py LSAT OUT` | the same as `extract.py` for volume 3, sections not used before |
+| `opt_sections.rs`, `usable.py` | sections the optimizer simulated, with proply's retries, and how many are usable |
 | `compare.py measured.csv name=polars.csv...` | the ratio of simulated to measured drag at equal lift |

@@ -37,6 +37,8 @@ lift coefficients of 0.2-0.8:
 | 302,000 | 1.02 | **0.97** |
 
 Bold is what proply uses.  Single sections scatter by 10-18% around these means.
+Experiment 1 below adds 7, 8 and sections held out: proply's present choice is 22%
+low on those at both 61,000 and 101,000, and 9 is within 8% throughout.
 
 **3. The 5 is a workaround for convergence, not a physical estimate.**  It was
 lowered because rust-foil often did not converge at 9: on NACA 2406-class sections
@@ -62,8 +64,9 @@ Over twelve NACA sections, 4-18% thick with 0-6% camber:
 So convergence no longer forces 5, but it still limits the choice.  At 9 the 4%
 thick sections lose up to 9 of 23 angles from 60,000 up (proply already uses 9
 above 100,000).  At 7, NACA 4412 lost 16 in a row at 60,000.  These are single
-sweeps of one outline; proply retries failed sweeps on two others, which was not
-tested here.  Converged does not mean correct: that is point 2.
+sweeps of one outline; proply retries failed sweeps on two others.  With those
+retries the problem is gone: see experiment 1.  Converged does not mean correct:
+that is point 2.
 
 **4. It is not all of it.**  Power missing from the prediction, as a share of the
 computed profile power, for 71-72 forward-flight runs of six propellers:
@@ -83,21 +86,24 @@ simulated drag falls faster with Reynolds number than the measured drag does.  A
 1.23 and 1.49 at 61,000, and 1.05 and 1.21 at 101,000.  That is only 2-3 points
 per case.
 
+**6. Speed or blade size matters besides Reynolds number** (experiment 2).
+
 ## Possible causes
 
 | | Cause | For | Against |
 |---|---|---|---|
-| A | `N_crit` too low | Points 2 and 3 | Leaves the trend with speed |
-| B | XFOIL's bubble model has the wrong Reynolds trend | Point 5; one E387 study finds the computed bubble too small and the drag too low at Re 60,000 [3] | The average at 61,000 is too *high* with `N_crit` 9 |
+| A | `N_crit` too low | **Confirmed on held-out sections** (experiment 1) | Leaves the trend with speed |
+| B | XFOIL's bubble model has the wrong Reynolds trend | Point 5; one E387 study finds the computed bubble too small and the drag too low at Re 60,000 [3] | The average at 61,000 is not too low with `N_crit` 9; Reynolds number alone does not explain the trend (experiment 2) |
 | C | The blades differ from the section: 3D-printed surface, trailing edge 0.75% of chord thick | The thickness is in the published outline [1]; proply's polars close the trailing edge | Roughness at Re 6,500 *lowered* power by 5% [4] |
-| D | The blades twist or bend under load | Grows with speed | Changes thrust more than power at a given thrust |
+| D | The blades twist or bend under load | Grows with speed | Changes thrust more than power at a given thrust; the pitch needed to match the thrust does not grow with speed |
 | E | Rotation changes the boundary layer | Known for stalled inboard sections | Cruise sections are not stalled |
-| F | Torque measurement error | Torque is small (the shortfall is 1-3 mN m) | It is not a constant offset: it triples from 3,000 to 5,000 rpm |
+| F | Torque measurement error | Torque is small (the shortfall is 1-3 mN m) | It is not a constant offset: it triples from 3,000 to 5,000 rpm; nor a constant share (experiment 2) |
 
 ## Experiments
 
 In order; each is cheap compared with the next.  The scripts of 1-3 exist in
-`experiments/section-drag` and `experiments/helical-wake`.
+`experiments/section-drag` and `experiments/helical-wake`.  1 and 2 are done; their
+results follow the list.
 
 1. **Choose `N_crit` on sections alone.**  Run 7, 8 and 9 on the 15 sections, then
    check the choice on sections of UIUC volume 3, which have not been looked at.
@@ -116,12 +122,66 @@ In order; each is cheap compared with the next.  The scripts of 1-3 exist in
    stand as printed and again sanded smooth.  *Settles the rest of C for the blades
    proply is used for.*
 
+### Result 1: `N_crit` 9, and convergence allows it
+
+Simulated over measured drag at lift coefficients of 0.2-0.8.  "Held out" are the
+clean sections of volume 3 up to 13% thick with outlines not used before: 7 at
+Re 61,000, 22 above.
+
+| Re | 5 | 7 | 8 | 9 | held out: 5 | 7 | 8 | 9 |
+|---|---|---|---|---|---|---|---|---|
+| 61,000 | 0.89 | 0.97 | 1.04 | 1.12 | 0.78 | 0.87 | 0.93 | 1.00 |
+| 101,000 | 0.83 | 0.87 | 0.90 | 0.94 | 0.78 | 0.83 | 0.86 | 0.92 |
+| 202,000 | 0.98 | 0.95 | 0.96 | 0.97 | 0.89 | 0.90 | 0.92 | 0.95 |
+| 302,000 | 1.02 | 0.94 | 0.94 | 0.97 | 0.95 | 0.94 | 0.95 | 0.97 |
+
+On the first 15 sections 8 was the choice, the only value within 10% everywhere.
+It failed on the held-out ones, 14% low at 101,000.  9 passes there, and its one
+miss is 12% high at 61,000 on the first set.  So 9 is the best of these, but it was
+picked after seeing both sets and has no untouched test left.
+
+Lost polars are not an obstacle.  Of 200 sections drawn at random from those the
+optimizer simulated for the gallery (5-16% thick, Re 30,000-91,000), none is unusable
+by proply's own rule at 5, 7, 8 or 9 when its retries are allowed.  None was under 5%
+thick.  What designs would notice at 9 instead of 5: median drag at a lift
+coefficient of 0.5 up by 43%, best lift/drag down by 6%, maximum lift unchanged.
+
+### Result 2: Reynolds number is not the whole trend
+
+Missing power over computed profile power, on the 84 DA4002 runs solved at 5, 7 and 8:
+
+| | 5 in, 4,000 rpm | 5,000 | 6,000 | 9 in, 2,000 | 3,000 | 4,000 | 5,000 |
+|---|---|---|---|---|---|---|---|
+| Re at 0.75 R | 15,000 | 19,000 | 23,000 | 25,000 | 37,000 | 49,000 | 62,000 |
+| Tip speed, m/s | 27 | 33 | 40 | 24 | 36 | 48 | 60 |
+| `N_crit` 5 | 14% | 19% | 22% | 9% | 29% | 45% | 59% |
+| `N_crit` 8 | -7% | -10% | -16% | -21% | -7% | 10% | 26% |
+
+- Fitted on both at `N_crit` 8, the ratio rises by 0.35 per factor e in tip speed (95%
+  interval 0.12 to 0.60) and 0.11 in Reynolds number (-0.05 to 0.28).  With 5, 7 and
+  9 the speed term is also clear of zero and the Reynolds term hardly or not.
+- Blade size fits as well as speed, so the two cannot be told apart.  Against speed:
+  within the 5 in runs there is no rise at 8.
+- It is not twisting under load in any simple form: the pitch needed to match the
+  thrust does not grow with speed on either propeller at 5 to 8.
+- At rest, without any model, the 5 in blades have a 2-12% lower figure of merit than
+  the 9 in ones at the same Reynolds number.  The pairs are not exact twins: 5x2.65
+  has over 2 degrees less twist than 9x4.76.
+- No `N_crit` removes the trend.  At 9 the 9 in propeller runs from 14% too much power
+  at 2,000 rpm to 2% too little at 5,000.
+- **New: lift fails at the lowest Reynolds numbers.**  At 15,000-25,000 a higher
+  `N_crit` loses lift: at 9 the 5 in blades need 3 degrees more pitch, and half of the
+  runs at Re 23,000 never reach their thrust.  The tested blades therefore do not
+  support 9 below about 30,000.  proply simulates no polars there, but its lowest
+  one is at 30,000.
+
+Next are experiments 3 and 4.
+
 ## Candidate models
 
-1. **`N_crit` 9 at every Reynolds number** (or the value from experiment 1).
-   One constant, standard practice, no fitting to propellers.  This is the
-   expected first step, provided the thin sections keep usable polars.  If they do
-   not, mend the convergence rather than lower `N_crit` again: that changes the drag.
+1. **`N_crit` 9 at every Reynolds number.  Recommended.**  One constant, standard
+   practice, no fitting to propellers, and no jump at 100,000.  Experiment 1 supports
+   it on drag and on convergence.  It does not remove the trend with speed.
 2. **The same, plus a drag correction by Reynolds number** taken from the measured
    sections, never from propellers.  Only if experiment 1 confirms point 5.
 3. **A surface setting** (smooth or as printed) that lowers `N_crit` or trips the
