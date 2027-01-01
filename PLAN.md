@@ -21,11 +21,10 @@ Each step is its own branch and commit series, and starts only when the previous
    - *Done when:* turnigy and rotax gain thrust with torque within 1%, and no station outboard of 0.3R is stalled.
 6. **Section drag** ([RESEARCH.md](RESEARCH.md)) Every wake model needed about 10% too little power in forward flight. **Partly done on 2027-01-01:** `N_crit` is 9 at every Reynolds number, which brings the power at the measured thrust within 1.2% at rest and 4.3% in forward flight for 9 in propellers at about 5,000 rpm. Sections are simulated with their real blunt trailing edge since 2027-01-02. **Checked on 2027-01-02** against 42 more measured sections: the mean drag is within 10% from Re 60,000 to 300,000, but about a third too high at 40,000 and 10-12% too low at lift coefficients of 0.6-0.8. Still open: 3-4% too little power that section data do not explain, and the drag of edges thicker than 1% of chord.
    - *Done when:* simulated section drag is within 10% of the UIUC wind-tunnel data on average at Re 60k-300k, and propeller power at the measured thrust within 5% without a fitted factor.
-7. **Proposal 5b: RPM search** Full-voltage and required-thrust modes, five coarse points then one full design; off by default in the browser.
-   - *Done when:* blade and motor torque agree within 1% at every reported point.
+7. **Proposal 5b: RPM search** **Dropped on 2027-01-02.** The motor's operating torque and RPM are known, so a design maximizes thrust at that torque and RPM, as proply already does: blade and motor torque agree within 0.1% for the whole gallery.
 
 **After every step that changes designs:** re-simulate the gallery and compare with the baseline; then `make wasm` and `make build-date` before committing.
 
 **Decisions needed from you**
 - Settled on 2027-01-01: step 4 as above, checked against UIUC data.
-- Before step 7: may `thrust` become a real input again?
+- Settled on 2027-01-02: torque and RPM are the inputs and thrust is maximized, so `thrust` does not become an input.

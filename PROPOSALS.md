@@ -31,7 +31,7 @@ propeller.  The code that produced them is in
 5. **1**, for cruise props.  Their results barely depend on proposal 3.
 6. **3b**: tip loss, checked against measurements.  Hold hover redesigns until
    then.
-7. **5b**: the RPM search, which multiplies the cost of everything above.
+7. **5b**: the RPM search (dropped, see there).
 
 ## Search cost
 
@@ -384,7 +384,8 @@ lower RPM.
 - Use a standard atmosphere for `altitude`: density, viscosity and speed of
   sound together, passed to the solver, Reynolds number and Mach number.
 
-**Change, 5b: the search.**
+**Change, 5b: the search.**  *Dropped on 2027-01-02: the motor's operating torque and RPM
+are known, so thrust is maximized at that point.*
 - *Most thrust at full voltage:* one variable.  Take RPM along the full-voltage
   line and design each blade to absorb the motor's torque there, so blade and
   motor agree by construction.
