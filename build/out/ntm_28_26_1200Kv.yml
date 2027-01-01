@@ -34,6 +34,7 @@ performance:
   tip_speed_mps: 85.494906
   tip_mach: 0.251
   simulated_polars_percent: 96.8
+  stalled_stations: 0
 sections:
 - r_m: 0.005
   r_over_R: 0.08

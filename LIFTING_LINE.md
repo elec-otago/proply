@@ -133,6 +133,13 @@ the textbook `½ρV²c(cl cosφ − cd sinφ)` form.
   composed per-station distribution (best local section L/D, smoothed) —
   a continuous camber is avoided because the polar cache hashes camber
   at 0.01 granularity;
+- under the mechanical thickness law the winner's section is then improved:
+  the law only says how thin a section may be, and a thicker one often has
+  more lift and less drag.  The design moves to the best of five
+  neighbours — minimum thickness ±3% of chord, camber ±2%, or both up — as long as
+  the score gains 0.001, up to 18% thickness and 6% camber.  Each
+  neighbour gets its own attack-angle limits and a chord search from the
+  current one.  A given `camber` is kept;
 - every station's attack-angle seed comes from a best-L/D scan of the
   (cached) polars at the station's Reynolds number, quantised to whole
   degrees and then smoothed (least-squares fit, floored at zero), with

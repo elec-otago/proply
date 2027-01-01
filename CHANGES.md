@@ -1,4 +1,26 @@
 # CHANGES
+## 2027-01-02 — The design picks section thickness and camber for thrust
+
+### proply-rs
+
+- **Sections can be thicker than bending requires.**  The mechanical law only says how
+  thin a section may be, and the design always used that.  After the camber scan it now
+  tries minimum thicknesses up to 18% of the chord and cambers up to 6% (was 4%), in
+  steps of 3% and 2%, and keeps what gives more thrust.  `thickness_floor` is the lowest
+  it may go; a given `camber` is kept.  Without the mechanical law nothing changes.
+- **rotax_912_uls and turnigy_CA_120 reach their torque.**  Rotax gives 1,057 N at
+  335 Nm (was 926 N at 301), turnigy 129 N at 14.05 Nm (was 114 N at 13.0), with
+  sections at least 12% and 9% thick and 6% camber.
+- **Gallery** at the same torque: ntm_propdrive_28_36 gains 5.5%, dys_1806_2300kv 2.5%; the
+  others stay within 0.3%, as thin sections already suit them.
+- A carried-over design gets the stall limits of its new, thinner sections.  It kept those
+  of the thicker ones and could be loaded past its real maximum lift.
+- New in the summary: `stalled_stations`, the stations outboard of 0.3 R past maximum lift
+  at the design point.  It is 0 for the whole gallery.
+- Thicker blades are heavier: the design does not weigh that.
+- The first design of a prop needs more polars where the search moves (ntm_propdrive_28_36:
+  169 more, 5 minutes on two cores).  Later ones are about as fast as before.
+
 ## 2027-01-02 — Sections are simulated with their blunt trailing edge
 
 ### proply-rs

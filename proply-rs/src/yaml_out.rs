@@ -109,6 +109,10 @@ struct Performance {
     /// numbers, or on the flat plate.  Lifting-line designs only.
     #[serde(skip_serializing_if = "Option::is_none")]
     simulated_polars_percent: Option<f64>,
+    /// Stations outboard of 0.3 R that run past maximum lift at the design
+    /// point.  Lifting-line designs only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stalled_stations: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,6 +257,7 @@ pub fn summary(
             simulated_polars_percent: p
                 .simulated_thrust_share
                 .map(|share| (1000.0 * share).round() / 10.0),
+            stalled_stations: p.stalled_stations,
         },
         sections,
     };

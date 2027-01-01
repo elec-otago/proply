@@ -126,6 +126,10 @@ table).  The floor also keeps the polars inside the foil families'
 support.  Wherever the floor binds, the blade is stiffer than the sizing
 requires, so the realized deflection is *at most* the allowed one.
 
+The lifting-line design may raise this floor, up to 18%, where a thicker
+section gives more thrust at the same torque (`lift_line_design`).
+`thickness_floor` is then the lowest it may go.
+
 ## How the calculation impacts the foil thickness
 
 - **The thickness follows the load, not the hub geometry.**  The root
@@ -151,7 +155,7 @@ requires, so the realized deflection is *at most* the allowed one.
 - **The tip section is a floor decision.**  The tip carries almost no
   moment, so its thickness is whatever the floor is — the law never
   sizes a useful tip from the load alone.  Raise `thickness_floor` for a
-  chunkier tip.
+  chunkier tip than the design picks.
 - **It replaces the power law's numbers.**  On the web-default design
   (68 mm radius, three blades, 3 GPa modulus, 5% of R allowed), sized
   with the real NACA sections (zero camber): root `t/c ≈ 0.17` (versus
@@ -208,7 +212,7 @@ from ≈ 0.17 at the nylon/ABS default (3 GPa) to the `thickness_floor`
 | `mech_thickness` | use the mechanical law instead of the geometric power law | bool | `false` |
 | `modulus` | elastic modulus `E` of the blade material (moulded nylon/ABS ≈ 3 GPa, carbon ≈ 70–150 GPa) | Pa (`"3 GPa"`, `"3000 MPa"`) | `3e9` |
 | `deflection_fraction` | allowed tip deflection as a fraction of the prop radius `R` | — | `0.05` |
-| `thickness_floor` | minimum section thickness as a fraction of the local chord | — | `0.06` |
+| `thickness_floor` | minimum section thickness as a fraction of the local chord; the lifting-line design may choose more | — | `0.06` |
 
 The pipeline runs the design once (with the geometric law) to get the
 converged station loads, sizes the thickness law from them, and re-runs

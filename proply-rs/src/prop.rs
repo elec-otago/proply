@@ -34,6 +34,27 @@ use indicatif::{ProgressBar, ProgressStyle};
 /// discrete polar families.
 pub const CAMBER_CANDIDATES: [f64; 3] = [0.0, 0.02, 0.04];
 
+/// The steps in minimum thickness/chord and in camber of the section search in
+/// [`Prop::lift_line_design`].  For the two cruise props it was made for, 1%
+/// steps, and a separate thickness at the tip, each gained less than 0.1%
+/// thrust: not worth the polars.
+const SECTION_STEP: (f64, f64) = (0.03, 0.02);
+/// The thickest minimum thickness/chord and the largest camber it tries.
+const SECTION_THICKEST: f64 = 0.18;
+const SECTION_CAMBER_MAX: f64 = 0.06;
+/// The smallest gain in [`design_score`] it moves for.
+const SECTION_MIN_GAIN: f64 = 1.0e-3;
+/// Most moves it makes.
+const SECTION_MOVES: usize = 8;
+
+/// The stall count starts at this share of the tip radius: inboard the
+/// sections are thick, slow and carry little.
+const STALL_FROM: f64 = 0.3;
+/// A station counts as stalled from this angle (rad) past maximum lift, which
+/// is itself located to half a sample, about 0.15 degrees
+/// ([`FoilSimulator::lift_range`]).
+const STALL_MARGIN: f64 = 0.0026;
+
 /// Minimum chord (m) anywhere on the blade.
 const CH_FLOOR: f64 = 0.002;
 /// Lower bound on the common attack-angle offset `da` over the best-L/D
@@ -356,6 +377,10 @@ pub struct Prop {
     /// simulated polars, not from fills or the flat plate.  Lifting-line
     /// designs only.
     pub simulated_thrust_share: Option<f64>,
+    /// Stations of the exported blade from [`STALL_FROM`] of the radius outward
+    /// that run past maximum lift on their own polar.  Lifting-line designs
+    /// only.
+    pub stalled_stations: Option<usize>,
 }
 
 /// How many times the mechanical law is sized (and the blade designed again).
@@ -404,6 +429,7 @@ impl Prop {
             prev_win: None,
             unverified: false,
             simulated_thrust_share: None,
+            stalled_stations: None,
         }
     }
 
@@ -1282,7 +1308,48 @@ impl Prop {
         crate::dprintln!("warm-up {}: done", what);
     }
 
-    /// One camber candidate's design pass: build the station elements from
+    /// Measure the sections of several candidates, each a camber per station
+    /// and a minimum thickness (see [`PassSeed::floor`]), at the stations'
+    /// full chords and speeds.  One worker pool warms all their polars first:
+    /// the rust-foil sweeps dominate a cold run.
+    fn measure_sections(
+        &self,
+        rr: &[f64],
+        chords: &[f64],
+        speeds: &[f64],
+        sections: &[(Vec<f64>, f64)],
+        what: &str,
+    ) -> Vec<SectionRow> {
+        let rows: Vec<Vec<FoilFamily>> = sections
+            .iter()
+            .map(|(camber, floor)| {
+                let law = self.mech_thickness_law.as_ref().map(|l| l.with_floor(*floor));
+                (0..rr.len())
+                    .map(|i| station_foil(&self.param, law.as_ref(), rr[i], chords[i], camber[i]))
+                    .collect()
+            })
+            .collect();
+        let work: Vec<(FoilFamily, f64)> =
+            rows.iter().flat_map(|row| row.iter().cloned().zip(speeds.iter().copied())).collect();
+        self.warm_polar_pool(&work, what);
+        rows.iter()
+            .map(|row| {
+                let mut out = SectionRow { alpha: Vec::new(), ld: Vec::new(), lift: Vec::new() };
+                for (f, &v) in row.iter().zip(speeds) {
+                    let mut fs = FoilSimulator::new(Rc::new(RefCell::new(f.clone())), self.store.clone());
+                    fs.set_air(self.param.air());
+                    fs.set_plate_mode(self.plate_mode);
+                    let (alpha, ld) = Self::best_ld::<FoilFamily>(&fs, v);
+                    out.alpha.push(alpha);
+                    out.ld.push(ld);
+                    out.lift.push(fs.lift_range(v));
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// One section candidate's design pass: build the station elements from
     /// `camber_dist`, prescribe the attack angles `alpha_base` (plus a common
     /// offset `da` matched so the blade absorbs exactly `q_target` of torque,
     /// by an inner monotone bisection) and optimise the chord-spline controls
@@ -1315,6 +1382,8 @@ impl Prop {
         s_cap: f64,
         label: &str,
         camber_dist: &[f64],
+        // The thicknesses `law` has as its floor (see [`PassSeed::floor`]).
+        floor: f64,
         alpha_base: &[f64],
         alpha_range: &[(f64, f64)],
         // Warm start for the first Nelder-Mead run: the previous torque
@@ -1322,6 +1391,8 @@ impl Prop {
         // The incumbent's pass re-optimizes from its previous optimum, so
         // consecutive matches' designs (and torque samples) stay close.
         x0_seed: Option<&[f64]>,
+        // Search from `x0_seed` only.
+        polish: bool,
         pb: &ProgressBar,
     ) -> Option<PassOutcome> {
         let m = rr.len();
@@ -1557,6 +1628,9 @@ impl Prop {
             runs.push(full_chord);
         }
         runs.push(vec![MID_START; n_ctrl]);
+        if polish {
+            runs.truncate(1);
+        }
         let mut best_x: Vec<f64> = vec![1.0; n_ctrl];
         let mut best_f = f64::INFINITY;
         for x0 in runs {
@@ -1640,6 +1714,7 @@ impl Prop {
             phis: b.phis,
             chords,
             camber_dist: camber_dist.to_vec(),
+            floor,
             design_x,
         })
     }
@@ -1709,96 +1784,28 @@ impl Prop {
             None => CAMBER_CANDIDATES.to_vec(),
         };
 
-        // Candidate seeds as plain per-station data (the passes build their
-        // own blade elements: `Rc`-based elements cannot cross threads).  The
-        // station foils are collected for every candidate first so a single
-        // worker pool can warm all the polar buckets the seeding queries
-        // (the first-touch rust-foil sweeps dominate a cold run).
-        let mut rows: Vec<Vec<(FoilFamily, f64)>> = Vec::with_capacity(cambers.len());
-        let mut work: Vec<(FoilFamily, f64)> = Vec::new();
-        let mut seen: HashSet<(String, u64)> = HashSet::new();
-        for &m_c in &cambers {
-            let row: Vec<(FoilFamily, f64)> = rr
-                .iter()
-                .map(|&r| {
-                    let vv = ((u_0 * u_0) + (omega * r).powi(2)).sqrt();
-                    let c = chord_law(&self.param, n_blades, r, 0.0, s_cap);
-                    (station_foil(&self.param, self.mech_thickness_law.as_ref(), r, c, m_c), vv)
-                })
-                .collect();
-            for (f, vv) in &row {
-                let key = (f.hash(), f.reynolds(*vv).to_bits());
-                if seen.insert(key) {
-                    work.push((f.clone(), *vv));
-                }
-            }
-            rows.push(row);
-        }
-        self.warm_polar_pool(&work, "seeding warm-up");
+        let floor = self.param.thickness_floor;
 
-        // Seed the best-L/D attack angles from the (now cached) polars.
-        // Each seed is (label, per-station camber, smoothed attack angles).
-        // The per-station best-L/D scans mostly hit the warmed polars, but
-        // on a cold cache they simulate their own (serially) and the phase
-        // runs minutes with no other output: show a bar (hidden when
-        // stderr is not a TTY).
-        let mut seeds: Vec<PassSeed> =
-            Vec::with_capacity(cambers.len() + 2);
-        let mut raw_alphas: Vec<Vec<f64>> = Vec::with_capacity(cambers.len());
-        let mut lds: Vec<Vec<f64>> = Vec::with_capacity(cambers.len());
-        let mut lift_rows: Vec<Vec<Option<(f64, f64)>>> = Vec::with_capacity(cambers.len());
-        let seed_pb = ProgressBar::new((rows.len() * m) as u64);
-        seed_pb.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed_precise}] {pos}/{len} station seeds ({msg}, eta {eta})",
-            )
-            .unwrap(),
-        );
-        for (row, &m_c) in rows.iter().zip(cambers.iter()) {
-            seed_pb.set_message(format!("m={:.2}", m_c));
-            let mut alpha_raw: Vec<f64> = Vec::with_capacity(m);
-            let mut ld_row: Vec<f64> = Vec::with_capacity(m);
-            let mut lift_row: Vec<Option<(f64, f64)>> = Vec::with_capacity(m);
-            for (f, vv) in row {
-                let mut fs =
-                    FoilSimulator::new(Rc::new(RefCell::new(f.clone())), self.store.clone());
-                fs.set_air(self.param.air());
-                if self.plate_mode {
-                    fs.set_plate_mode(true);
-                }
-                let (a, l) = Self::best_ld::<FoilFamily>(&fs, *vv);
-                alpha_raw.push(a);
-                ld_row.push(l);
-                lift_row.push(fs.lift_range(*vv));
-                seed_pb.inc(1);
-            }
-            // The raw best-L/D angles are jagged station-to-station: quantised to
-            // whole degrees by the scan, and stepped wherever the Reynolds number
-            // crosses a polar bucket or the low-Re flat-plate cutoff.  Re and Mach
-            // vary smoothly with r, so the underlying optimum does too: use a
-            // least-squares fit (as the BEM path does for the twist) everywhere
-            // downstream (`eval`, `meet_torque`, the final twist assembly).  The
-            // smoothed angles are floored at zero: a *negative* best-L/D (or a
-            // polynomial edge overshoot below it) would prescribe a negative-lift
-            // section — a tip brake — and polars can produce spurious
-            // negative-alpha optima on thin low-Re outboard sections.  A real
-            // section's best L/D sits at positive lift; the floor keeps the
-            // design out of the negative-lift flow branch entirely.
-            let alpha_base: Vec<f64> =
-                smooth_alpha_curve(&rr, &alpha_raw).iter().map(|&a| a.max(0.0)).collect();
-            let alpha_range = attack_range(&rr, &alpha_base, &lift_row);
-            seeds.push(PassSeed {
-                label: format!("m={:.2}", m_c),
-                camber: vec![m_c; m],
-                alpha_base,
-                alpha_range,
-                start: None,
-            });
-            raw_alphas.push(alpha_raw);
-            lift_rows.push(lift_row);
-            lds.push(ld_row);
-        }
-        seed_pb.finish();
+        // Measure every candidate's sections first: the seeds are plain
+        // per-station data (the passes build their own blade elements:
+        // `Rc`-based elements cannot cross threads).
+        let chords: Vec<f64> =
+            rr.iter().map(|&r| chord_law(&self.param, n_blades, r, 0.0, s_cap)).collect();
+        let speeds: Vec<f64> =
+            rr.iter().map(|&r| ((u_0 * u_0) + (omega * r).powi(2)).sqrt()).collect();
+        let measure = |sections: &[(Vec<f64>, f64)], what: &str| -> Vec<SectionRow> {
+            self.measure_sections(&rr, &chords, &speeds, sections, what)
+        };
+        let uniform: Vec<_> = cambers.iter().map(|&m_c| (vec![m_c; m], floor)).collect();
+        let measured = measure(&uniform, "seeding warm-up");
+        let mut seeds: Vec<PassSeed> = uniform
+            .into_iter()
+            .zip(&measured)
+            .zip(&cambers)
+            .map(|(((camber, floor), row), m_c)| {
+                PassSeed::new(format!("m={:.2}", m_c), &rr, camber, floor, row)
+            })
+            .collect();
 
         // The composed per-station distribution: best candidate at each
         // radius (thick root sections prefer little or no camber, thin
@@ -1806,22 +1813,8 @@ impl Prop {
         // 0.01 polar-hash grid, competing against the uniform candidates on
         // the same objective.
         if self.param.camber.is_none() {
+            let lds: Vec<Vec<f64>> = measured.iter().map(|row| row.ld.clone()).collect();
             let (m_dist, winners) = compose_camber(&rr, &lds, &cambers);
-            let mut work: Vec<(FoilFamily, f64)> = Vec::new();
-            for (i, &r) in rr.iter().enumerate() {
-                let vv = ((u_0 * u_0) + (omega * r).powi(2)).sqrt();
-                let c = chord_law(&self.param, n_blades, r, 0.0, s_cap);
-                let f = station_foil(&self.param, self.mech_thickness_law.as_ref(), r, c, m_dist[i]);
-                let key = (f.hash(), f.reynolds(vv).to_bits());
-                if seen.insert(key) {
-                    work.push((f, vv));
-                }
-            }
-            self.warm_polar_pool(&work, "composed-camber warm-up");
-            // Each station keeps its winning candidate's attack angle.
-            let alpha_raw: Vec<f64> = (0..m).map(|i| raw_alphas[winners[i]][i]).collect();
-            let alpha_base: Vec<f64> =
-                smooth_alpha_curve(&rr, &alpha_raw).iter().map(|&a| a.max(0.0)).collect();
             crate::dprintln!(
                 "lift-line composed camber m(r): [{}]",
                 m_dist
@@ -1830,37 +1823,30 @@ impl Prop {
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            let lift_row: Vec<Option<(f64, f64)>> = (0..m).map(|i| lift_rows[winners[i]][i]).collect();
-            let alpha_range = attack_range(&rr, &alpha_base, &lift_row);
-            seeds.push(PassSeed {
-                label: "m(r) per-station".into(),
-                camber: m_dist,
-                alpha_base,
-                alpha_range,
-                start: None,
-            });
+            // Each station keeps its winning candidate's attack angles.
+            let row = SectionRow {
+                alpha: (0..m).map(|i| measured[winners[i]].alpha[i]).collect(),
+                ld: Vec::new(),
+                lift: (0..m).map(|i| measured[winners[i]].lift[i]).collect(),
+            };
+            seeds.push(PassSeed::new("m(r) per-station".into(), &rr, m_dist, floor, &row));
         }
 
         // The previous operating point's winning design re-competes as the
         // incumbent, warm-started from its own controls: the pipeline's
         // second run (the mechanical-thickness law sized on the first
         // run's loads) then starts from the first run's geometry instead of
-        // the full chord — the two designs stay on one branch.
+        // the full chord — the two designs stay on one branch.  Its sections
+        // are measured again: the new law changes their thickness, and with it
+        // the angles they stall at.
         if let Some(prev) = self.prev_win.as_ref() {
-            if prev.camber_dist.len() == m
-                && prev.alpha_base.len() == m
-                && prev.design_x.len() == n_ctrl
-            {
-                seeds.insert(
-                    0,
-                    PassSeed {
-                        label: "prev".to_string(),
-                        camber: prev.camber_dist.clone(),
-                        alpha_base: prev.alpha_base.clone(),
-                        alpha_range: prev.alpha_range.clone(),
-                        start: Some(prev.design_x.clone()),
-                    },
-                );
+            if prev.camber_dist.len() == m && prev.design_x.len() == n_ctrl {
+                let section = [(prev.camber_dist.clone(), prev.floor)];
+                let row = &measure(&section, "incumbent warm-up")[0];
+                let [(camber, floor)] = section;
+                let mut seed = PassSeed::new("prev".into(), &rr, camber, floor, row);
+                seed.start = Some(prev.design_x.clone());
+                seeds.insert(0, seed);
             }
         }
 
@@ -1874,7 +1860,6 @@ impl Prop {
         let store = self.store.clone();
         let radial_res = self.radial_resolution;
         let plate_mode = self.plate_mode;
-        let mut outcomes: Vec<PassOutcome> = Vec::new();
         // Each pass's Nelder-Mead evaluations carry full circulation solves
         // and, on a cold cache, fresh polar simulations (the moved chords
         // hit new Reynolds buckets), so minutes can pass between printed
@@ -1889,97 +1874,107 @@ impl Prop {
             .unwrap(),
         );
         eval_pb.set_message("camber candidate passes");
-        if worker_count() > 1 {
-            thread::scope(|s| {
-                let handles: Vec<_> = seeds
-                    .into_iter()
-                    .map(|seed| {
-                        let (store, rr, ref_r, cap_ctl, annuli) =
-                            (&store, &rr, &ref_r, &cap_ctl, &annuli);
-                        let eval_pb = &eval_pb;
-                        s.spawn(move || {
-                            Self::run_design_pass(
-                                param,
-                                law,
-                                n_blades,
-                                plate_mode,
-                                store,
-                                radial_res,
-                                rr,
-                                ref_r,
-                                cap_ctl,
-                                annuli,
-                                rpm,
-                                omega,
-                                u_0,
-                                q_target,
-                                n_ctrl,
-                                s_cap,
-                                &seed.label,
-                                &seed.camber,
-                                &seed.alpha_base,
-                                &seed.alpha_range,
-                                seed.start.as_deref(),
-                                eval_pb,
-                            )
-                        })
-                    })
-                    .collect();
-                for h in handles {
-                    if let Some(o) = h.join().expect("design pass panicked") {
-                        outcomes.push(o);
-                    }
-                }
-            });
-        } else {
-            // No thread support (wasm) or a single core: the candidate
-            // passes run inline, in seed order.  Identical results — the
-            // passes are independent by construction.
-            for seed in seeds {
-                if let Some(o) = Self::run_design_pass(
-                    param,
-                    law,
-                    n_blades,
-                    plate_mode,
-                    &store,
-                    radial_res,
-                    &rr,
-                    &ref_r,
-                    &cap_ctl,
-                    &annuli,
-                    rpm,
-                    omega,
-                    u_0,
-                    q_target,
-                    n_ctrl,
-                    s_cap,
-                    &seed.label,
-                    &seed.camber,
-                    &seed.alpha_base,
-                    &seed.alpha_range,
-                    seed.start.as_deref(),
-                    &eval_pb,
-                ) {
-                    outcomes.push(o);
-                }
+        let pass = |seed: PassSeed| -> Option<PassOutcome> {
+            Self::run_design_pass(
+                param,
+                law.map(|l| l.with_floor(seed.floor)).as_ref(),
+                n_blades,
+                plate_mode,
+                &store,
+                radial_res,
+                &rr,
+                &ref_r,
+                &cap_ctl,
+                &annuli,
+                rpm,
+                omega,
+                u_0,
+                q_target,
+                n_ctrl,
+                s_cap,
+                &seed.label,
+                &seed.camber,
+                seed.floor,
+                &seed.alpha_base,
+                &seed.alpha_range,
+                seed.start.as_deref(),
+                seed.polish,
+                &eval_pb,
+            )
+        };
+        let run_passes = |seeds: Vec<PassSeed>| -> Vec<PassOutcome> {
+            if worker_count() > 1 {
+                thread::scope(|s| {
+                    let handles: Vec<_> = seeds.into_iter().map(|seed| s.spawn(|| pass(seed))).collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().expect("design pass panicked"))
+                        .collect()
+                })
+            } else {
+                // No thread support (wasm) or a single core: the candidate
+                // passes run inline, in seed order.  Identical results — the
+                // passes are independent by construction.
+                seeds.into_iter().filter_map(&pass).collect()
             }
-        }
-        eval_pb.finish();
+        };
+        let outcomes = run_passes(seeds);
 
         let keeps = |o: &PassOutcome| keeps_to_torque(o.met, o.q, q_target);
-        let mut win = match outcomes
-            .into_iter()
-            .reduce(|a, b| if ranks_before((keeps(&b), b.f), (keeps(&a), a.f)) { b } else { a })
-        {
+        let better = |a: &PassOutcome, b: &PassOutcome| ranks_before((keeps(a), a.f), (keeps(b), b.f));
+        let mut win = match outcomes.into_iter().reduce(|a, b| if better(&b, &a) { b } else { a }) {
             Some(w) => w,
             // No candidate produced a usable design (every pass failed to
             // match the torque target); nothing to report or export.
             None => return (0.0, 0.0, 1.0),
         };
+
+        // --- Section thickness and camber, around the winner --------------
+        // The bending law only says how thin a section may be.  Try thicker
+        // ones and other cambers, each with its own zero and maximum lift, and
+        // the chord re-optimised from the winner's; move to the best until
+        // none gains.
+        if self.mech_thickness_law.is_some() {
+            let free_camber = self.param.camber.is_none() && !self.param.arad;
+            // The scan has tried the uniform cambers at the design's own floor.
+            let mut tried: Vec<Vec<i64>> =
+                cambers.iter().map(|&m_c| section_key(&vec![m_c; m], self.param.thickness_floor)).collect();
+            tried.push(section_key(&win.camber_dist, win.floor));
+            for _ in 0..SECTION_MOVES {
+                let mut trials =
+                    section_neighbours(&win.camber_dist, win.floor, self.param.thickness_floor, free_camber);
+                trials.retain(|(camber, floor)| {
+                    let key = section_key(camber, *floor);
+                    let new = !tried.contains(&key);
+                    tried.push(key);
+                    new
+                });
+                let rows = measure(&trials, "section warm-up");
+                let seeds = trials
+                    .into_iter()
+                    .zip(&rows)
+                    .map(|((camber, floor), row)| {
+                        let label = format!("m={:.2}..{:.2} t>={:.2}", camber[0], camber[m - 1], floor);
+                        let mut seed = PassSeed::new(label, &rr, camber, floor, row);
+                        seed.start = Some(win.design_x.clone());
+                        seed.polish = true;
+                        seed
+                    })
+                    .collect();
+                let best = run_passes(seeds).into_iter().reduce(|a, b| if better(&b, &a) { b } else { a });
+                match best {
+                    Some(b) if better(&b, &win) && (b.f < win.f - SECTION_MIN_GAIN || !keeps(&win)) => win = b,
+                    _ => break,
+                }
+            }
+        }
+        eval_pb.finish();
         crate::dprintln!(
             "Lifting-line design: camber {} da={:.3} T={:.4} Q={:.4}",
             win.label, win.da, win.t, win.q
         );
+        // The blade's thickness law from here on is the winner's.
+        self.mech_thickness_law = self.mech_thickness_law.as_ref().map(|l| l.with_floor(win.floor));
         // The exported camber is a solved smooth spline too: the composed
         // m(r) candidate is quantised to the 0.01 polar-hash grid, leaving
         // small steps between adjacent stations.  Fit a low-order
@@ -2329,6 +2324,19 @@ impl Prop {
                 100.0 * share
             );
         }
+        self.stalled_stations = trimmed.as_ref().map(|(_, r)| {
+            let stalled: Vec<String> = (0..m)
+                .filter(|&i| rr[i] >= STALL_FROM * r_tip)
+                .filter_map(|i| {
+                    let (_, top) = elements[i].fs.lift_range((omega * rr[i]).hypot(u_0))?;
+                    let over = r.alpha[i] - top;
+                    (over > STALL_MARGIN)
+                        .then(|| format!("{:.2}R (+{:.2} deg)", rr[i] / r_tip, over.to_degrees()))
+                })
+                .collect();
+            crate::dprintln!("stations past maximum lift: {} [{}]", stalled.len(), stalled.join(", "));
+            stalled.len()
+        });
         let (q, t) = match trimmed {
             Some((pitch, r)) => {
                 for (i, be) in elements.iter_mut().enumerate() {
@@ -2660,6 +2668,30 @@ fn smooth_twist_spline(twist: &[f64]) -> Vec<f64> {
 /// degrees of the solved values.
 const TWIST_SMOOTH_LAM: f64 = 2.0;
 
+/// The sections one step away from (`camber`, `floor`): thicker or thinner, more
+/// or less camber, and thicker with more camber.  Thicknesses stay between
+/// `thinnest`, the design's own minimum, and [`SECTION_THICKEST`]; without
+/// `free_camber` the camber stays.
+fn section_neighbours(camber: &[f64], floor: f64, thinnest: f64, free_camber: bool) -> Vec<(Vec<f64>, f64)> {
+    let (dt, dm) = SECTION_STEP;
+    // On the polars' grid, so that equal sections are recognised as such.
+    let bend = |d: f64| -> Vec<f64> {
+        let moved = |m: &f64| (100.0 * (m + d).min(SECTION_CAMBER_MAX).max(0.0)).round() / 100.0;
+        camber.iter().map(moved).collect()
+    };
+    let thick = |d: f64| (floor + d).clamp(thinnest, SECTION_THICKEST.max(thinnest));
+    let mut out = vec![(camber.to_vec(), thick(dt)), (camber.to_vec(), thick(-dt))];
+    if free_camber {
+        out.extend([(bend(dm), floor), (bend(-dm), floor), (bend(dm), thick(dt))]);
+    }
+    out
+}
+
+/// A section choice on the polars' 0.01 grid, to recognise one tried before.
+fn section_key(camber: &[f64], floor: f64) -> Vec<i64> {
+    camber.iter().chain([&floor]).map(|v| (100.0 * v).round() as i64).collect()
+}
+
 /// Compose a per-station camber distribution from `lds[c][i]`, the section
 /// L/D of candidate camber `c` at station `i`: each station takes its best
 /// candidate's camber, the resulting step distribution is smoothed with a
@@ -2695,7 +2727,16 @@ fn compose_camber(rr: &[f64], lds: &[Vec<f64>], candidates: &[f64]) -> (Vec<f64>
     (m_dist, winners)
 }
 
-/// One lifting-line camber candidate to run a design pass on.
+/// What the polars say of one candidate's sections, per station.
+struct SectionRow {
+    /// Angle (rad) of the best lift/drag, and that lift/drag.
+    alpha: Vec<f64>,
+    ld: Vec<f64>,
+    /// Angles of zero and of maximum lift ([`FoilSimulator::lift_range`]).
+    lift: Vec<Option<(f64, f64)>>,
+}
+
+/// One section candidate (camber and minimum thickness) to run a design pass on.
 struct PassSeed {
     label: String,
     /// Camber per station.
@@ -2704,9 +2745,34 @@ struct PassSeed {
     alpha_base: Vec<f64>,
     /// Smallest and largest attack angle per station (see [`attack_range`]).
     alpha_range: Vec<(f64, f64)>,
-    /// Warm-start controls for the first Nelder-Mead run: only for the
-    /// previous operating point's incumbent design (see [`Prop::prev_win`]).
+    /// Minimum thickness/chord under the mechanical law.
+    floor: f64,
+    /// Warm-start controls for the first Nelder-Mead run: for the previous
+    /// operating point's incumbent design (see [`Prop::prev_win`]) and for
+    /// the section search.
     start: Option<Vec<f64>>,
+    /// Search from `start` only: the chord moves little with the section.
+    polish: bool,
+}
+
+impl PassSeed {
+    /// The raw best-L/D angles are jagged station-to-station: quantised to
+    /// whole degrees by the scan, and stepped wherever the Reynolds number
+    /// crosses a polar bucket or the low-Re flat-plate cutoff.  Re and Mach
+    /// vary smoothly with r, so the underlying optimum does too: use a
+    /// least-squares fit (as the BEM path does for the twist) everywhere
+    /// downstream.  The smoothed angles are floored at zero: a *negative*
+    /// best-L/D (or a polynomial edge overshoot below it) would prescribe a
+    /// negative-lift section — a tip brake — and polars can produce spurious
+    /// negative-alpha optima on thin low-Re outboard sections.  A real
+    /// section's best L/D sits at positive lift; the floor keeps the design
+    /// out of the negative-lift flow branch entirely.
+    fn new(label: String, rr: &[f64], camber: Vec<f64>, floor: f64, row: &SectionRow) -> Self {
+        let alpha_base: Vec<f64> =
+            smooth_alpha_curve(rr, &row.alpha).iter().map(|&a| a.max(0.0)).collect();
+        let alpha_range = attack_range(rr, &alpha_base, &row.lift);
+        Self { label, camber, alpha_base, alpha_range, floor, start: None, polish: false }
+    }
 }
 
 /// One camber candidate's converged design pass: its [`design_score`], the
@@ -2726,6 +2792,8 @@ struct PassOutcome {
     phis: Vec<f64>,
     chords: Vec<f64>,
     camber_dist: Vec<f64>,
+    /// See [`PassSeed::floor`].
+    floor: f64,
     /// The winning chord-spline controls (`x ∈ [0, 1]`, the Nelder-Mead
     /// design variables) — kept so the next torque match can warm-start
     /// from this design instead of the full chord.
@@ -3164,6 +3232,19 @@ mod tests {
             m_dist[0],
             m_dist[n - 1]
         );
+    }
+
+    #[test]
+    fn section_neighbours_stay_in_bounds_and_on_the_grid() {
+        let all = section_neighbours(&[0.04, 0.05], 0.06, 0.06, true);
+        assert_eq!(all.len(), 5);
+        assert!(all.contains(&(vec![0.06, 0.06], 0.06)), "camber stops at the largest: {all:?}");
+        assert!(all.contains(&(vec![0.02, 0.03], 0.06)));
+        assert!(all.iter().all(|(_, t)| (0.06..=SECTION_THICKEST).contains(t)), "{all:?}");
+        // The design's own minimum thickness holds, even one over the search's range.
+        let pinned = section_neighbours(&[0.04, 0.05], 0.25, 0.25, false);
+        assert!(pinned.iter().all(|s| *s == (vec![0.04, 0.05], 0.25)), "{pinned:?}");
+        assert_ne!(section_key(&[0.04], 0.06), section_key(&[0.04], 0.09));
     }
 
     #[test]
