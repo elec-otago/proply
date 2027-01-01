@@ -18,3 +18,7 @@ not copied here.
 | `blunt_outlines.py`, `blunt_drag.py` | sections with blunt and closed trailing edges, Clark Y of several thicknesses, and the ratio of their drag |
 | `section_correction.py` | drag correction by Reynolds number from sections alone |
 | `compare.py measured.csv name=polars.csv...` | the ratio of simulated to measured drag at equal lift |
+| `more_sections.py LSAT OUTLINES OUT` | SoarTech 8 and volumes 4 and 5 (result 5); `OUTLINES` holds `c_<name>` files from the UIUC coordinate database |
+| `more_compare.py` | simulated over measured drag at seven Reynolds numbers, with standard errors; `-x` leaves out sections used before |
+| `correction_by_lift.py` | drag correction by Reynolds number and lift, applied to the propellers' polars for `../helical-wake/known_sections.py` |
+| `thick_te.py` | measured, simulated and Hoerner's drag of a thickened trailing edge |

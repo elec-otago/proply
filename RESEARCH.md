@@ -104,7 +104,7 @@ per case.
 
 In order; each is cheap compared with the next.  The scripts of 1-3 exist in
 `experiments/section-drag` and `experiments/helical-wake`.  1 to 4 are done; their
-results follow the list.
+results follow the list, with more sections in result 5.
 
 1. **Choose `N_crit` on sections alone.**  Run 7, 8 and 9 on the 15 sections, then
    check the choice on sections of UIUC volume 3, which have not been looked at.
@@ -139,7 +139,7 @@ Re 61,000, 22 above.
 On the first 15 sections 8 was the choice, the only value within 10% everywhere.
 It failed on the held-out ones, 14% low at 101,000.  9 passes there, and its one
 miss is 12% high at 61,000 on the first set.  So 9 is the best of these, but it was
-picked after seeing both sets and has no untouched test left.
+picked after seeing both sets; result 5 tests it on sections not used here.
 
 Lost polars are not an obstacle.  Of 200 sections drawn at random from those the
 optimizer simulated for the gallery (5-16% thick, Re 30,000-91,000), none is unusable
@@ -231,7 +231,8 @@ mean power error at the measured thrust:
   predicted, heavily loaded ones less.  At `N_crit` 7 this is mostly gone.
 - **Wind-tunnel sections show the same trend.**  Below Re 101,000, measured over simulated
   drag rises by 23% per factor e (14 to 31, 23 sections); from 61,000 to 302,000 it rises
-  by only 2% (-2 to 6).  So XFOIL's boundary layer explains roughly half of the propellers' trend.
+  by only 2% (-2 to 6).  So XFOIL's boundary layer explains roughly half of the propellers' trend
+  (more, with the data of result 5).
 
 A correction from sections alone (measured over simulated: 0.71 at 39,000, 0.95 at 61,000,
 1.09 at 101,000, 1.04-1.06 above) was tried on the propellers without fitting.  It cuts the
@@ -240,12 +241,73 @@ DA4002's spread between 2,000 and 5,000 rpm from 18 to 3 points, and the 9 in er
 NR640 need 6-10% too little power.  Its effect comes from the value at 39,000, which rests on two sections.
 Without that value almost nothing changes.  **Not adopted.**
 
-What would settle it, in order:
+### Result 5: `N_crit` 9 holds on 42 new sections, and most of the trend is section drag
 
-1. Measured sections with blunt edges of 3-10% of chord at Re 30,000-100,000, to check
-   the base drag (see result 3).
-2. More measured sections at Re 30,000-60,000.  The three volumes used here have three
-   sections there; UIUC volume 5 and SoarTech 8 should have more.
+[SoarTech 8](https://m-selig.ae.illinois.edu/uiuc_lsat/Airfoils-at-Low-Speeds.pdf) [5]
+measured its sections in another tunnel (Princeton); volumes 4 and 5 of the UIUC tests add
+more.  Clean sections up to 13% thick whose outline was not used before, simulated over
+measured drag at lift coefficients of 0.2-0.8 (standard error 0.01-0.05; SD2030 was tested in both tunnels
+and counts twice):
+
+| Re | sections | `N_crit` 7 | 8 | 9 | 9, lift below 0.5 | 9, above 0.5 |
+|---|---|---|---|---|---|---|
+| 40,000 | 2 | 1.22 | 1.27 | 1.33 | 1.36 | 1.28 |
+| 60,000 | 34 | 0.85 | 0.93 | **1.02** | 1.12 | 0.93 |
+| 80,000 | 5 | 0.89 | 0.93 | **0.98** | 1.00 | 0.93 |
+| 100,000 | 42 | 0.88 | 0.93 | **0.98** | 1.02 | 0.94 |
+| 150,000 | 30 | 0.90 | 0.92 | **0.95** | 1.01 | 0.90 |
+| 200,000 | 43 | 0.90 | 0.92 | **0.94** | 1.00 | 0.90 |
+| 300,000 | 41 | 0.91 | 0.91 | **0.91** | 0.97 | 0.87 |
+
+- **This is the untouched test that `N_crit` 9 lacked, and it passes**: within 10% on average
+  from 60,000 to 300,000, and better than 7 or 8 up to 200,000.  Single sections scatter by 7-15%.
+- **At 40,000 the simulated drag is far too high.**  The five tests there (GM15, AG12, AG16 and
+  MA409 twice) average 1.33.  Lower `N_crit` hardly helps.  proply's lowest polar is at 30,000,
+  where there is still no measurement.
+- **New: the error depends on lift.**  From 100,000 up, over all 91 models old and new, the
+  drag is right at lift coefficients of 0.2-0.4, but the measured drag is 11-14% higher than
+  simulated at 0.6-0.8 and 21-37% at 0.8-1.0.  So proply slightly favours sections that work hard.
+
+**Most of the propellers' trend follows from this.**  A correction from all sections, by Reynolds
+number alone or also by lift, applied to the propellers of experiment 4 with nothing fitted to
+them (`correction_by_lift.py`; 387 cases solved by all three, blunt edges):
+
+| Power at the measured thrust | as simulated | by Re | by Re and lift |
+|---|---|---|---|
+| mean error, all | 10.2% | 7.7% | 6.7% |
+| mean error above Re 30,000 | 5.0% | 5.3% | 4.9% |
+| mean with sign, above 30,000 | +1.6% | -4.1% | -3.2% |
+| 9 in, 2,000 to 5,000 rpm | +14 to -2% | +1 to -6% | +4 to -6% |
+| change per factor e in Re, above 30,000 | -16 points | -3 | -7 |
+
+So XFOIL's drag at Re 30,000-60,000 explains more than the half stated under result 4.  What
+is left is mostly a steady 3-4% too little power.  The printed surface (cause C) could be the
+reason; nothing here tests it.  **Not adopted**: above Re 30,000, where proply's blades
+work, the average error is the same, and below 60,000 the correction rests on five tests.
+
+**Blunt edges: between proply's simulation and Hoerner.**  SoarTech 8 also measured three of its
+models with a wedge on the trailing edge, 0.72-0.84% of chord thick.  Drag added, as a share of
+the thin model's, at lift coefficients of 0.3-0.8 (`thick_te.py`):
+
+| Re | tests | measured | simulated | Hoerner |
+|---|---|---|---|---|
+| 100,000-150,000 | 5 | 2% | 0% | 5% |
+| 200,000-300,000 | 6 | 10.5% | 6.0% | 9.8% |
+
+At 200,000-300,000 the simulation finds just over half of the added drag (4.5 points short,
+standard error 1.4) and Hoerner's formula fits.  Below, both are within the scatter of 2 points.
+So the formula is a fair correction for the larger blades; for gaps above 1% of chord, which most small
+gallery blades have, there is still no measurement here.
+
+Two papers by Sant, Ayuso and Meseguer (Madrid) tested trailing edges 2-10% of chord thick at
+low Reynolds numbers, but their host refuses automated downloads, so they have not been read:
+<https://core.ac.uk/download/148664153.pdf>, <https://core.ac.uk/download/148662156.pdf>.
+
+What would settle the rest, in order:
+
+1. Those two papers, for thick edges.
+2. Experiment 5, for the steady 3-4%.
+3. Any measured section at Re 30,000-40,000.
 
 ## Candidate models
 
@@ -253,8 +315,8 @@ What would settle it, in order:
    practice, no fitting to propellers, and no jump at 100,000.  Experiment 1 supports
    it on drag and on convergence.  It does not remove the trend with speed.
 2. **The same, plus a drag correction by Reynolds number** taken from the measured
-   sections, never from propellers.  Tried in experiment 4: right direction, but it rests on
-   two sections at Re 39,000.  Needs more data first.
+   sections, never from propellers.  Tried in experiment 4, and with far more data in
+   result 5: it removes most of the trend but not the average error above Re 30,000.
 3. **A surface setting** (smooth or as printed) that lowers `N_crit` or trips the
    flow.  Only if experiment 5 shows a difference.
 
@@ -271,12 +333,12 @@ Any of these changes every stored polar (`POLAR_VERSION`) and every design.
   flight, with no trend with speed above 5 points of total power, and with nothing
   fitted to propellers.
 
-Status on 2027-01-01, with `N_crit` 9: the section criterion holds on the held-out
-sections, but those were also used to choose the value.  For propellers, the Rust
+Status on 2027-01-02, with `N_crit` 9: **the section criterion is met**, on 42 sections not used
+to choose the value (result 5).  For propellers, the Rust
 model, with blunt edges, is within 4.3% on the 18 forward-flight cases at about 5,000 rpm (`wake_check.rs`),
 and over four blade families the mean error above Re 30,000 is 5.0% with blunt edges and
 5.6% with closed ones.  The trend of up to 18 points with speed
-remains.  So neither is settled.
+remains, so the propeller criterion is not met.
 
 Until then, comparisons between designs at similar Reynolds numbers are more
 trustworthy than absolute power or efficiency.
@@ -297,3 +359,6 @@ trustworthy than absolute power or efficiency.
    <https://home.hccnet.nl/d.f.volkers/LaminarSeparationBubble_Eppler387_2.pdf>
 4. *Numerical and Experimental Study on the Addition of Surface Roughness to
    Micro-Propellers*, <https://arxiv.org/pdf/2306.17087> (search summary only).
+5. M. S. Selig, J. F. Donovan and D. B. Fraser, *Airfoils at Low Speeds*, SoarTech 8, 1989.
+   Text: <https://m-selig.ae.illinois.edu/uiuc_lsat/Airfoils-at-Low-Speeds.pdf>, data:
+   <https://m-selig.ae.illinois.edu/uiuc_lsat/Stec8.zip>.  Thickened edges: figs. 5.1-5.3.
