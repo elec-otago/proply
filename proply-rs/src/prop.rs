@@ -1100,14 +1100,13 @@ impl Prop {
             })
             .collect();
         let fs: Vec<&FoilSimulator<FoilFamily>> = elements.iter().map(|be| &be.fs).collect();
-        let infl = lift_line::influence(&rr, self.n_blades);
+        let annuli = lift_line::annuli(&rr, self.n_blades);
         // The motor's spare torque falls steadily with RPM, to below zero at
         // the no-load speed.
         let spare = |rpm: f64| -> Option<f64> {
             let omega = optimize::rpm2omega(rpm);
-            let seed: Vec<f64> = stations.iter().map(|s| 0.25 * omega * s.r * s.c).collect();
-            let blade = lift_line::analyse_with_influence(
-                &stations, self.n_blades, omega, self.param.forward_airspeed, &fs, &seed, &infl,
+            let blade = lift_line::analyse_annuli(
+                &stations, omega, self.param.forward_airspeed, &fs, &annuli,
             );
             blade.converged.then(|| motor.torque_at(rpm, volts) - blade.torque)
         };
@@ -1274,7 +1273,7 @@ impl Prop {
     /// with warm-chained Nelder-Mead starts on the resulting thrust.  At a
     /// fixed (torque, RPM) operating point the shaft power Q·ω is fixed, so
     /// maximum thrust *is* maximum efficiency.  Self-contained (own elements
-    /// and warm state, parameter-only geometry laws) so the camber candidates
+    /// and torque-match hint, parameter-only geometry laws) so the camber candidates
     /// can run in parallel on scoped threads; returns the measured geometry,
     /// or `None` when no usable design was found.  `law` is the active
     /// thickness
@@ -1291,7 +1290,7 @@ impl Prop {
         rr: &[f64],
         ref_r: &[f64],
         cap_ctl: &[f64],
-        infl: &lift_line::Influence,
+        annuli: &lift_line::Annuli,
         rpm: f64,
         omega: f64,
         u_0: f64,
@@ -1334,13 +1333,11 @@ impl Prop {
         // inner root search (`meet_torque` below), not optimized.
         // `alpha_i =
         // best_L/D_i + da` is prescribed (`twist = phi + alpha`), so there is
-        // no twist<->induction feedback; the circulation solve is converged
-        // by damped Newton (warm-started from the previous evaluation).  The
+        // no twist<->induction feedback.  The
         // chord at any radius is the smooth PCHIP spline through the
         // controls at `ref_r` (clipped to the local geometric cap for
         // safety), so there are no taper/cap kinks.
         let state = RefCell::new(elements);
-        let pg = RefCell::new(vec![0.0; m]); // warm-start gamma
         // The last match's offset and d(relative torque)/d(da).
         let da_hint = RefCell::new((0.0_f64, 8.0_f64));
         let da_max = largest_offset(alpha_base, alpha_limit);
@@ -1352,8 +1349,7 @@ impl Prop {
         #[allow(clippy::type_complexity)]
         let eval = |controls: &[f64],
                     da: f64,
-                    elems: &mut Vec<BladeElement<FoilFamily>>,
-                    seed: &[f64]|
+                    elems: &mut Vec<BladeElement<FoilFamily>>|
          -> lift_line::LiftLineResult {
             let unload = root_unload_ramp(rr, param.hub_radius);
             let alphas = attack_angles(alpha_base, alpha_limit, da, &unload);
@@ -1371,9 +1367,7 @@ impl Prop {
                 })
                 .collect();
             let fs_refs: Vec<&FoilSimulator<FoilFamily>> = elems.iter().map(|be| &be.fs).collect();
-            let res = lift_line::solve_with_influence(
-                &stations, n_blades, omega, u_0, &fs_refs, seed, infl,
-            );
+            let res = lift_line::solve_annuli(&stations, omega, u_0, &fs_refs, annuli);
             for i in 0..m {
                 elems[i].set_twist(res.phi[i] + alphas[i]);
             }
@@ -1404,17 +1398,12 @@ impl Prop {
                            tol: f64|
          -> TorqueMatch {
             let (hint, slope) = *da_hint.borrow();
-            // Seed of the next solve: the last converged circulation.
-            let mut seed = pg.borrow().clone();
             let mut best: Option<Matched> = None;
             let mut least_defect = f64::INFINITY;
             // Solve at one offset; returns the signed relative torque error.
             let mut sample = |da: f64, best: &mut Option<Matched>| -> f64 {
-                let r = eval(controls, da, elems, &seed);
+                let r = eval(controls, da, elems);
                 let miss = (r.torque - q_target) / q_target.max(1.0e-9);
-                if r.converged {
-                    seed = r.gamma.clone();
-                }
                 let bad = defect(&r);
                 least_defect = least_defect.min(bad);
                 if bad == 0.0 && best.as_ref().is_none_or(|b| miss.abs() < b.err) {
@@ -1423,7 +1412,6 @@ impl Prop {
                         err: miss.abs(),
                         t: r.thrust,
                         q: r.torque,
-                        gamma: r.gamma,
                         phis: r.phi,
                     });
                 }
@@ -1487,7 +1475,6 @@ impl Prop {
             if let Some(b) = &best {
                 let slope = slope_now.filter(|s| (0.5..100.0).contains(s)).unwrap_or(slope);
                 *da_hint.borrow_mut() = (b.da, slope);
-                *pg.borrow_mut() = b.gamma.clone();
             }
             match best {
                 Some(b) if b.err <= tol => TorqueMatch::Met(b),
@@ -1569,8 +1556,8 @@ impl Prop {
             }
         }
         // Warm-chained scaled restarts around the running best (they keep
-        // working the promising region, and the shared gamma/da warm state
-        // — pg / da_hint — is already near the solution).  A restart that
+        // working the promising region, and the shared torque-match hint
+        // — da_hint — is already near the solution).  A restart that
         // cannot beat the running best stops the chain: the simplex is
         // already in the solution's basin, and a scaled copy would only
         // re-grind it (the log showed ~half of all evaluations repeating
@@ -1597,12 +1584,11 @@ impl Prop {
 
         // Measure the winner with a tighter torque match, so that the
         // candidates compete on thrust at the same torque.  The match can
-        // settle on another branch of the flow: keep the state the search
+        // land past a jump of a stalling section: keep the state the search
         // found unless the new one is as good.
         let mut elements = std::mem::take(&mut *state.borrow_mut());
         let controls = controls_at(&design_x);
         da_hint.borrow_mut().0 = b.da;
-        *pg.borrow_mut() = b.gamma.clone();
         if let TorqueMatch::Met(again) = meet_torque(&controls, &mut elements, TORQUE_TOL_FINAL) {
             let score = design_score(again.t, again.q, q_target, &ideal);
             if !met || score <= f + 1.0e-3 {
@@ -1610,7 +1596,7 @@ impl Prop {
             }
         }
         // Leave the elements on the adopted state, not the last sample.
-        eval(&controls, b.da, &mut elements, &b.gamma);
+        eval(&controls, b.da, &mut elements);
         let chords: Vec<f64> = elements.iter().map(|be| be.foil.borrow().chord()).collect();
         crate::dprintln!(
             "lift-line camber {}: T={:.4} Q={:.4} (err {:.2}%{}, score {:.5}) da={:.3} of {:.3}, x=[{}]",
@@ -1636,12 +1622,11 @@ impl Prop {
             phis: b.phis,
             chords,
             camber_dist: camber_dist.to_vec(),
-            gamma: b.gamma,
             design_x,
         })
     }
 
-    /// Design a blade with the coupled lifting line that absorbs exactly
+    /// Design a blade with the lifting line that absorbs exactly
     /// `q_target` of torque at `rpm` and maximises the resulting thrust
     /// (i.e. the efficiency: the shaft power Q·ω is fixed by the operating
     /// point).  One design pass — no iteration over a thrust target.
@@ -1687,7 +1672,7 @@ impl Prop {
             .collect();
         // The trailed-wake influence depends only on the station radii and the
         // blade count, so build it once and share it across the passes.
-        let infl = lift_line::influence(&rr, n_blades);
+        let annuli = lift_line::annuli(&rr, n_blades);
         // Per-control upper bound: the geometrically-allowed chord (taper
         // capped by blade spacing) at each reference radius, thinned by `s_cap`
         // when a minimum aspect ratio was requested.
@@ -1863,7 +1848,7 @@ impl Prop {
 
         // --- One full design pass per candidate, in parallel --------------
         // The passes are independent (separate elements, attack angles and
-        // warm state), so they run on scoped threads; the best score (the
+        // torque-match hint), so they run on scoped threads; the best score (the
         // one the optimizer minimises, see [`design_score`]) wins, so camber
         // competes with chord shape on equal terms.
         let param = &self.param;
@@ -1891,8 +1876,8 @@ impl Prop {
                 let handles: Vec<_> = seeds
                     .into_iter()
                     .map(|seed| {
-                        let (store, rr, ref_r, cap_ctl, infl) =
-                            (&store, &rr, &ref_r, &cap_ctl, &infl);
+                        let (store, rr, ref_r, cap_ctl, annuli) =
+                            (&store, &rr, &ref_r, &cap_ctl, &annuli);
                         let eval_pb = &eval_pb;
                         s.spawn(move || {
                             Self::run_design_pass(
@@ -1905,7 +1890,7 @@ impl Prop {
                                 rr,
                                 ref_r,
                                 cap_ctl,
-                                infl,
+                                annuli,
                                 rpm,
                                 omega,
                                 u_0,
@@ -1943,7 +1928,7 @@ impl Prop {
                     &rr,
                     &ref_r,
                     &cap_ctl,
-                    &infl,
+                    &annuli,
                     rpm,
                     omega,
                     u_0,
@@ -2030,7 +2015,7 @@ impl Prop {
         // The exported blade is a smooth realisation of the design: the
         // chord's geometric cap can kink where the optimizer's spline
         // meets it, so the exported chord re-fits the winning chord over
-        // the span and the cold re-match below settles the operating point
+        // the span and the re-match below settles the operating point
         // on this smoothed blade (the analysis stations then use these
         // chords).
         let chord_shape: Vec<f64>;
@@ -2053,21 +2038,13 @@ impl Prop {
             let fit = polyfit(&rr, &raw, deg);
             chord_shape = (0..m).map(|i| polyval(&fit, rr[i]).clamp(lo, hi)).collect();
         }
-        // The exported blade's own operating point.  An independent cold
-        // solve (starting from zero circulation, not the optimizer's warm
-        // state) can settle on a neighbouring branch of the nonlinear flow
-        // and absorb a few percent more or less torque than the warm state
-        // the pass measured — and the exported blade is what the summary
-        // reports.  Re-match `da` with cold starts so the cold-absorbed
-        // torque hits the target, and export/report *that* state: the
-        // design point is then exactly what an independent solve of the
-        // exported geometry measures.  The same cold solve provides the
-        // per-station flow diagnostics and the station loads the mechanical
-        // law sizes on.
+        // The exported blade's own operating point: smoothing changed the
+        // chords, so match `da` again for them, and export and report that
+        // state.  It also gives the per-station flow diagnostics and the
+        // station loads the mechanical law sizes on.
         let eval_at =
             |da: f64,
-             elems: &mut Vec<BladeElement<FoilFamily>>,
-             seed: &[f64]|
+             elems: &mut Vec<BladeElement<FoilFamily>>|
              -> (lift_line::LiftLineResult, Vec<f64>) {
                 let alphas = attack_angles(&win.alpha_base, &win.alpha_limit, da, &unload);
                 let stations: Vec<lift_line::Station> = (0..m)
@@ -2079,15 +2056,7 @@ impl Prop {
                     .collect();
                 let fs_refs: Vec<&FoilSimulator<FoilFamily>> =
                     elems.iter().map(|be| &be.fs).collect();
-                let res = lift_line::solve_with_influence(
-                    &stations,
-                    self.n_blades,
-                    omega,
-                    u_0,
-                    &fs_refs,
-                    seed,
-                    &infl,
-                );
+                let res = lift_line::solve_annuli(&stations, omega, u_0, &fs_refs, &annuli);
                 (res, alphas)
             };
         // The exported flow must also be *attached*: outside the inner hub
@@ -2104,7 +2073,7 @@ impl Prop {
         // exactly the target torque: the scale is the spline's one free
         // parameter and Q scales almost linearly with chord, so a short
         // multiplicative iteration on the measured Q (each step a full
-        // cold da re-match) converges in a few rounds.  The reported
+        // da re-match) converges in a few rounds.  The reported
         // operating point is then the smoothed, scaled blade's own state.
         //
         // The chord caps hold for the exported blade too: the scale stops
@@ -2123,48 +2092,27 @@ impl Prop {
             }
         };
         let rematch =
-            |elems: &mut Vec<BladeElement<FoilFamily>>, seed: &[f64]| -> (lift_line::LiftLineResult, Vec<f64>, f64, f64, bool) {
+            |elems: &mut Vec<BladeElement<FoilFamily>>| -> (lift_line::LiftLineResult, Vec<f64>, f64, f64, bool) {
             let mut da = win.da;
-            let (mut res, mut alphas) = eval_at(da, elems, seed);
+            let (mut res, mut alphas) = eval_at(da, elems);
             let mut err = (res.torque - q_target).abs() / target;
             let mut exported = physical(&res);
-            // A physical solve whose circulation seeds continuation retries
-            // for samples the primary seed lands off-branch on (the solve
-            // can flip to a spurious branch over a small da step).
-            let mut cont: Option<Vec<f64>> = if exported {
-                Some(res.gamma.clone())
-            } else {
-                None
-            };
-            let mut sample =
+            let sample =
                 |sda: f64, elems: &mut Vec<BladeElement<FoilFamily>>| -> (lift_line::LiftLineResult, Vec<f64>, bool) {
-                    let (r2, a2) = eval_at(sda, elems, seed);
-                    if physical(&r2) {
-                        cont = Some(r2.gamma.clone());
-                        return (r2, a2, true);
-                    }
-                    if let Some(g) = &cont {
-                        let (r3, a3) = eval_at(sda, elems, g);
-                        if physical(&r3) {
-                            cont = Some(r3.gamma.clone());
-                            return (r3, a3, true);
-                        }
-                    }
-                    (r2, a2, false)
+                    let (r2, a2) = eval_at(sda, elems);
+                    let ok = physical(&r2);
+                    (r2, a2, ok)
                 };
             if exported && err > 2.0e-3 {
-                // Expand a bracket around the warm da until the cold-absorbed
-                // torque straddles the target, then bisect.  Samples that fall
-                // onto a non-physical branch are not adopted but still bracket.
+                // Expand a bracket around the pass's da until the torque
+                // straddles the target, then bisect.  Unusable samples are not
+                // adopted but still bracket.
                 let mut best: Option<(f64, f64)> = None; // (err, da)
                 let (mut lo, mut hi) = (da, da);
                 let (mut q_lo, mut q_hi) = (res.torque, res.torque);
-                // Expand in small steps so the continuation seed tracks the
-                // physical branch: a 0.1 rad jump can leave it behind and
-                // every further sample lands off-branch.  A failed sample
-                // marks its end non-physical (INF); the expansion keeps
-                // walking that direction, since the branch may reappear or
-                // the bracketing torque may still lie past the dead spot.
+                // A failed sample marks its end unusable (INF); the expansion
+                // keeps walking that direction, since usable states may
+                // reappear past the dead spot.
                 for _ in 0..10 {
                     let bracketed = q_lo.is_finite()
                         && q_hi.is_finite()
@@ -2231,16 +2179,14 @@ impl Prop {
             (res, alphas, da, err, exported)
         };
         let (mut res, mut alphas, mut da, mut err, mut exported);
-        let mut verified: &str = "cold";
         {
             let mut scale = 1.0;
             // The smoothed chord shape is the exported blade's chord: apply
-            // it before the first solve so the cold re-match below measures
+            // it before the first solve so the re-match below measures
             // (and reports) the blade that is actually exported — even when
             // the raw design already sits on the target torque.
             set_chords(&mut elements, scale);
-            let zeros = vec![0.0; m];
-            (res, alphas, da, err, exported) = rematch(&mut elements, &zeros);
+            (res, alphas, da, err, exported) = rematch(&mut elements);
             for _ in 0..6 {
                 if !exported || err <= 2.0e-3 {
                     break;
@@ -2252,12 +2198,7 @@ impl Prop {
                 let prev_scale = scale;
                 scale = next;
                 set_chords(&mut elements, scale);
-                // Continue the branch the last physical state lives on:
-                // a fresh zero-seed solve at the scaled chord can settle on
-                // a different root and defeat the monotone Q(scale) the
-                // multiplicative update relies on.
-                let seed = res.gamma.clone();
-                let (r2, a2, d2, e2, x2) = rematch(&mut elements, &seed);
+                let (r2, a2, d2, e2, x2) = rematch(&mut elements);
                 if x2 && e2 < err {
                     (res, alphas, da, err, exported) = (r2, a2, d2, e2, true);
                 } else {
@@ -2269,53 +2210,32 @@ impl Prop {
                 }
             }
         }
-        // The zero-seed solve can die before the target torque: the cold
-        // branch it settles on may end just short of it (or the scaled
-        // continuation above may fail), while the design branch — the one
-        // the optimizer converged on — does absorb it.  Verify the
-        // exported blade on that branch too, seeded with the pass's own
-        // converged circulation, and report whichever verification reached
-        // the target; the cold state, when it does, stays the reported one.
-        if win.gamma.len() == m && (!exported || err > 2.0e-3) {
-            let (r4, a4, d4, e4, x4) = rematch(&mut elements, &win.gamma);
-            if x4 && e4 < err {
-                (res, alphas, da, err, exported) = (r4, a4, d4, e4, true);
-                verified = "branch";
-            }
-        }
-        // The exported blade: twist follows the solved inflow at the
-        // matched `da` (cold- or design-branch-verified above), so the
-        // geometry, the trace and the reported operating point all
-        // describe the same state.  When no physical state of the exported
-        // blade reaches the target torque (positive torque, every station
-        // lifting, no circulation spike) — the pass itself only adopted
-        // physical samples, so this should be rare — export the warm state
-        // the optimizer measured instead: its twists (win.phis) at its own
-        // matched `da`, and its matched operating point.  A re-solve can
-        // settle on a spurious circulation-spike branch that the
-        // optimizer's warm-started path never visits; that branch must not
-        // become the exported blade.
+        // The exported blade: twist follows the solved inflow at the matched
+        // `da`, so the geometry, the trace and the reported operating point
+        // all describe the same state.  Smoothing the chord can leave a blade
+        // near its limit without a usable state; export the state the
+        // optimizer measured then, with its twists and operating point.
         let (q, t) = if !exported {
-            let warm_alphas = attack_angles(&win.alpha_base, &win.alpha_limit, win.da, &unload);
+            let pass_alphas = attack_angles(&win.alpha_base, &win.alpha_limit, win.da, &unload);
             for (i, be) in elements.iter_mut().enumerate() {
-                be.set_twist(win.phis[i] + warm_alphas[i]);
+                be.set_twist(win.phis[i] + pass_alphas[i]);
             }
             da = win.da;
-            let err_warm = (win.q - q_target).abs() / target;
+            let err_pass = (win.q - q_target).abs() / target;
             crate::deprintln!(
-                "proply: no physical re-solve of the winning blade (cold or design branch); exporting the warm state (T={:.4} Q={:.4}, err {:.2}%)",
+                "proply: the smoothed winning blade has no usable state; exporting the optimizer's (T={:.4} Q={:.4}, err {:.2}%)",
                 win.t,
                 win.q,
-                100.0 * err_warm
+                100.0 * err_pass
             );
             crate::dprintln!(
-                "Lifting-line blade stations (warm state: T={:.4} Q={:.4}, err {:.2}%)",
+                "Lifting-line blade stations (optimizer's state: T={:.4} Q={:.4}, err {:.2}%)",
                 win.t,
                 win.q,
-                100.0 * err_warm
+                100.0 * err_pass
             );
-            err = err_warm;
-            // The warm state carries no station loads, and the last re-solve
+            err = err_pass;
+            // The optimizer's state carries no station loads, and the last re-solve
             // is not a physical one: size the blade on the design's thrust
             // spread evenly over the disk.
             if self.param.mech_thickness {
@@ -2323,8 +2243,7 @@ impl Prop {
                     be.thrust_n = Some(load);
                 }
             }
-            // The station rows below describe the cold re-solve (the last
-            // one attempted); label them as the reference state, not the
+            // The station rows below describe the last re-solve, not the
             // exported geometry's flow.
             (win.q, win.t)
         } else {
@@ -2337,8 +2256,7 @@ impl Prop {
                 }
             }
             crate::dprintln!(
-                "Lifting-line blade stations ({}-verified: T={:.4} Q={:.4}, err {:.2}%)",
-                verified,
+                "Lifting-line blade stations (T={:.4} Q={:.4}, err {:.2}%)",
                 res.thrust,
                 res.torque,
                 100.0 * err
@@ -2358,8 +2276,7 @@ impl Prop {
         // The report, and the loads the mechanical law sizes on, are this
         // blade's own.
         let q_trim = if err <= TOL_LIFT_LINE { q_target } else { q };
-        let seed = if exported { &res.gamma } else { &win.gamma };
-        let mut analyse = |pitch: f64, seed: &[f64]| -> Option<lift_line::LiftLineResult> {
+        let mut analyse = |pitch: f64| -> Option<lift_line::LiftLineResult> {
             let stations: Vec<Station> = (0..m)
                 .map(|i| Station {
                     r: rr[i],
@@ -2369,16 +2286,14 @@ impl Prop {
                 .collect();
             let fs_refs: Vec<&FoilSimulator<FoilFamily>> =
                 elements.iter().map(|be| &be.fs).collect();
-            let r = lift_line::analyse_with_influence(
-                &stations, n_blades, omega, u_0, &fs_refs, seed, &infl,
-            );
+            let r = lift_line::analyse_annuli(&stations, omega, u_0, &fs_refs, &annuli);
             crate::dprintln!(
                 "exported blade, pitch {:+.3} deg: T={:.4} Q={:.4} (converged: {})",
                 pitch.to_degrees(), r.thrust, r.torque, r.converged
             );
             physical(&r).then_some(r)
         };
-        let trimmed = trim_pitch(q_trim, seed, &mut analyse);
+        let trimmed = trim_pitch(q_trim, &mut analyse);
         self.unverified = trimmed.is_none();
         self.simulated_thrust_share = trimmed.as_ref().map(|(_, r)| {
             let total: f64 = r.d_thrust.iter().map(|dt| dt.abs()).sum();
@@ -2462,21 +2377,19 @@ const UNVERIFIED_NOTE: &str = "the exported blade has no converged attached-flow
 const TRIM_MAX: f64 = 0.10;
 
 /// Find the collective pitch (rad, added to the whole blade) at which the
-/// blade absorbs `q_target`.  `analyse(pitch, seed)` returns the blade's flow
-/// state, or `None` when it has no usable one; each solve is seeded with the
-/// closest state so far, to stay on its branch.  Returns the closest state
+/// blade absorbs `q_target`.  `analyse(pitch)` returns the blade's flow
+/// state, or `None` when it has no usable one.  Returns the closest state
 /// found, or `None` when the untrimmed blade itself has no usable state.
 fn trim_pitch(
     q_target: f64,
-    seed: &[f64],
-    analyse: &mut dyn FnMut(f64, &[f64]) -> Option<lift_line::LiftLineResult>,
+    analyse: &mut dyn FnMut(f64) -> Option<lift_line::LiftLineResult>,
 ) -> Option<(f64, lift_line::LiftLineResult)> {
     /// Relative torque error to stop at.
     const TOL: f64 = 1.0e-3;
-    /// Largest single pitch step (rad): small enough to follow the branch.
+    /// Largest single pitch step (rad): small enough to follow the torque curve.
     const STEP: f64 = 0.02;
     let error = |r: &lift_line::LiftLineResult| (r.torque - q_target) / q_target.abs().max(1.0e-9);
-    let mut best = (0.0, analyse(0.0, seed)?);
+    let mut best = (0.0, analyse(0.0)?);
     // Relative torque change per radian: a typical value until measured.
     let mut slope = 10.0;
     let mut limit = STEP;
@@ -2489,7 +2402,7 @@ fn trim_pitch(
         if (next - best.0).abs() < 1.0e-6 {
             break;
         }
-        match analyse(next, &best.1.gamma) {
+        match analyse(next) {
             Some(r) => {
                 let s = (error(&r) - e) / (next - best.0);
                 // Near stall the torque can fall with pitch: follow the
@@ -2603,7 +2516,6 @@ struct Matched {
     err: f64,
     t: f64,
     q: f64,
-    gamma: Vec<f64>,
     phis: Vec<f64>,
 }
 
@@ -2796,11 +2708,6 @@ struct PassOutcome {
     phis: Vec<f64>,
     chords: Vec<f64>,
     camber_dist: Vec<f64>,
-    /// The converged circulation of the pass's own final state: the design
-    /// branch's seed for the exported blade's verification, when the cold
-    /// (zero-seed) solve settles off that branch and cannot reach the
-    /// target torque.
-    gamma: Vec<f64>,
     /// The winning chord-spline controls (`x ∈ [0, 1]`, the Nelder-Mead
     /// design variables) — kept so the next torque match can warm-start
     /// from this design instead of the full chord.
@@ -3089,20 +2996,20 @@ mod tests {
     fn trim_finds_the_pitch_that_absorbs_the_torque() {
         let state = |q: f64| lift_line::LiftLineResult { torque: q, ..Default::default() };
         // A curved response with its root at 0.05 rad, more than one step away.
-        let mut f = |p: f64, _: &[f64]| Some(state(1.0 + 8.0 * (p - 0.05) + 20.0 * (p - 0.05).powi(2)));
-        let (pitch, r) = trim_pitch(1.0, &[], &mut f).unwrap();
+        let mut f = |p: f64| Some(state(1.0 + 8.0 * (p - 0.05) + 20.0 * (p - 0.05).powi(2)));
+        let (pitch, r) = trim_pitch(1.0, &mut f).unwrap();
         assert!((r.torque - 1.0).abs() <= 1.0e-3, "Q {}", r.torque);
         assert!((pitch - 0.05).abs() < 1.0e-3, "pitch {pitch}");
         // A blade past its torque peak needs less pitch for more torque.
-        let mut stalled = |p: f64, _: &[f64]| Some(state(1.0 - 6.0 * (p + 0.01)));
-        let (pitch, _) = trim_pitch(1.0, &[], &mut stalled).unwrap();
+        let mut stalled = |p: f64| Some(state(1.0 - 6.0 * (p + 0.01)));
+        let (pitch, _) = trim_pitch(1.0, &mut stalled).unwrap();
         assert!((pitch + 0.01).abs() < 1.0e-3, "pitch {pitch}");
         // States past 0.03 rad are unusable: the closest usable one is kept.
-        let mut g = |p: f64, _: &[f64]| (p <= 0.03).then(|| state(1.0 + 8.0 * (p - 0.05)));
-        let (pitch, _) = trim_pitch(1.0, &[], &mut g).unwrap();
+        let mut g = |p: f64| (p <= 0.03).then(|| state(1.0 + 8.0 * (p - 0.05)));
+        let (pitch, _) = trim_pitch(1.0, &mut g).unwrap();
         assert!((0.02..=0.03).contains(&pitch), "pitch {pitch}");
         // No usable state at all.
-        assert!(trim_pitch(1.0, &[], &mut |_, _| None).is_none());
+        assert!(trim_pitch(1.0, &mut |_| None).is_none());
     }
 
     #[test]
@@ -3305,7 +3212,7 @@ mod tests {
 
     #[test]
     fn lift_line_design_finite_and_torque_matching() {
-        // Plate polar (no rust-foil) so this is fast; checks the coupled
+        // Plate polar (no rust-foil) so this is fast; checks the
         // lifting-line produces a finite thrust while absorbing the target
         // torque at the design RPM.
         let mut prop = test_prop();
@@ -3411,7 +3318,7 @@ mod tests {
 
     #[test]
     fn lifting_line_design_matches_target_torque() {
-        // The direct operating-point design through the coupled lifting
+        // The direct operating-point design through the lifting
         // line: `design_for_torque` must absorb the target torque at the
         // design RPM in a single pass (no thrust-target iteration).
         let mut p = test_prop();

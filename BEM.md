@@ -4,7 +4,7 @@ How `proply-rs` sizes a propeller with classic blade-element momentum
 theory, as implemented in `proply-rs/src/blade_element.rs`,
 `proply-rs/src/optimize.rs` and the BEM branch of `proply-rs/src/prop.rs`
 (ported from the legacy Python `proply`).  This is the `--bem` /
-`"bem": true` design mode; the coupled-vortex alternative is documented
+`"bem": true` design mode; the lifting-line alternative is documented
 in [LIFTING_LINE.md](LIFTING_LINE.md).
 
 ## 1. Idea
@@ -15,9 +15,7 @@ element is treated as a streamtube of the actuator-disk momentum balance
 (the momentum side).  The induced velocity that makes both sides agree
 is the operating state of the element:
 
-- each station's annulus is independent — no radial coupling through a
-  shared wake (that coupling is precisely what the lifting-line method
-  adds);
+- each station's annulus is independent, as in the lifting-line method;
 - finite-blade effects enter through an empirical Prandtl tip/hub loss
   factor (no trailed vortex system is computed);
 - airfoil polars (`cl(α, Re)`, `cd(α, Re)`) come from simulated XFOIL

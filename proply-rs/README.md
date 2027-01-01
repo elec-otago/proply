@@ -10,7 +10,7 @@ STEP (AP242) file with true NURBS surfaces — no OpenSCAD, no STL.
 
 Two design solvers ship with the tool: the classic blade-element
 momentum path (`--naca --bem`; the method is documented in
-[BEM.md](../BEM.md)) and the coupled lifting-line / vortex-wake path
+[BEM.md](../BEM.md)) and the lifting-line path
 (`--lifting-line`; see [LIFTING_LINE.md](../LIFTING_LINE.md)), which
 `make gallery` uses for every prop.  A CST (Kulfan) foil family (`--cst` /
 `"cst": true` in the JSON)
@@ -186,42 +186,24 @@ The default `--bem` path is an **annular blade-element momentum theory**
 (the method and its equations are documented in
 [BEM.md](../BEM.md)): each
 radial station is sized independently, and blade finiteness enters only
-through an empirical Prandtl tip/hub-loss factor. That treats adjacent
-annuli as decoupled, so the finite-span (aspect-ratio) induced loss — the
-drag that a real, load-carrying blade pays for shedding a trailed wake — is
-only approximated, never computed.
+through Prandtl's tip/hub-loss factor.
 
-`--lifting-line` replaces that with a **coupled lifting-line / vortex
-model** (`src/lift_line.rs`; the physics — vortex system, pitch-resolved
-wake, solver, calibration — is documented in
-[LIFTING_LINE.md](../LIFTING_LINE.md)). It resolves the spanwise coupling directly, so
-induced loss emerges from the vortex system rather than a fitted factor.
+`--lifting-line` (`src/lift_line.rs`, documented in
+[LIFTING_LINE.md](../LIFTING_LINE.md)) solves each station exactly and designs
+the blade as a whole.
 
 ### The model (summary)
 
-Each blade carries a radial bound circulation `Γ(r)` (piecewise-constant
-per station); every jump sheds helical trailed vorticity, whose azimuth
-average induces at each station an axial `u_i` and the classical swirl
-`v_i = B·Γ/(4πr)`.  The axial wake model is **pitch-resolved**: tight
-(hover-class) wakes are the turn-stack azimuth average of the trailed
-helices — a stack of ring planes one wake pitch apart, so the disk
-interior sees actuator-disk-style downwash — blended onto
-the vortex cylinder, the exact average, for loose wakes.  The wake pitch
-follows the momentum slipstream of the converged load, prescribed from
-the disk-integral thrust (`T → pitch → re-solve`, never pointwise
-`ui → pitch`).
+Each blade carries a radial bound circulation `Γ(r)` and trails a helical
+vortex sheet.  Averaged around the circle, the sheet induces at a station only
+what the circulation there sets, which is annulus momentum theory; Prandtl's
+factor `F` corrects it for the finite number of blades.  One equation in the
+inflow angle is bracketed and solved per station, with no fitted constant and
+no starting guess.
 
-The circulation is solved by **damped Newton** (dense analytic
-Jacobian, Armijo line search) against `Γ = ½ c V cl(α)`, with the
-attack angle *prescribed* (`α = best-L/D seed + da`), so the exported
-twist is `φ + α` and the solve has no twist↔induction feedback to
-limit-cycle.
-
-The full method — the vortex geometry, both wake regimes and their
-constants, the momentum fixed point, the force projection, the design
-loop's chord-spline/camber/da machinery, the calibration tests and the
-known limitations — is documented in
-[LIFTING_LINE.md](../LIFTING_LINE.md).
+In the design loop the attack angle is *prescribed*
+(`α = best-L/D seed + da`), and the exported twist is `φ + α`.  The finished
+blade is analysed again at its exported pitch.
 
 ### Usage
 
@@ -232,24 +214,19 @@ cargo run --release -p proply-rs -- --lifting-line [--ar 5] [--chord-spline-n 5]
 
 ### Verification
 
-- `biot_savart_ring_matches_closed_form` — straight-segment Biot–Savart on a
-  vortex ring reproduces `Γ/(2a)` on-axis.
-- `ring_kernel_on_axis_is_one_over_2a` — the trailed-ring kernel recovers
-  `1/(2a)` on its own axis.
-- `swirl_is_b_gamma_over_4pi_r` — the swirl relation `B·Γ/(4πr)` is exact.
-- `lift_line_design_finite_and_thrust_matching` — the coupled solve is
+- `each_annulus_balances_momentum` — axial and angular momentum at every
+  station, from hover to cruise.
+- `results_do_not_depend_on_the_number_of_stations` — thrust and torque at 24
+  and 40 stations within 1% of 160.
+- `experiments/helical-wake` — comparison with measured propellers.
+- `lift_line_design_finite_and_thrust_matching` — the design is
   bounded, produces positive thrust and converges to a stable design.
 
 ### Status / limitations
 
-The azimuthally-averaged lifting line couples the radial stations through
-the trailed ring system, and the circulation is solved with a **damped
-Newton** method (dense analytic Jacobian of the residual
-`R_i = Gamma_i − ½ c_i V_i cl(alpha_i)` plus an Armijo backtracking line
-search). That converges cleanly to a genuine fixed point (residual
-`‖R‖ < 1e-6`, unit-tested) even where a plain Gauss–Seidel fixed point
-limit-cycles on the nonlinear stall polars — an earlier iteration of the
-solver diverged on the same case and now converges monotonically.
+Against measured propellers the model needs about 10% too little power in
+forward flight, most likely from section drag: see
+[RESEARCH.md](../RESEARCH.md).
 
 Remaining caveats: the design loop caps the attack-angle offset
 (`da ≤ 0.12 rad`) so the blade stays out of deep stall; thrust rises with

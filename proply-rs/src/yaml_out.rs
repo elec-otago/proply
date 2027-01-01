@@ -30,7 +30,7 @@ pub struct MotorInfo {
 /// One blade station, hub -> tip.  The induction-dependent fields (induced
 /// velocity and the element loads) are emitted only for BEM designs: that
 /// design loop leaves the converged induction on the elements, while the
-/// lifting-line loop solves the coupled system internally and reports only
+/// lifting-line loop solves the flow internally and reports only
 /// the totals.
 #[derive(Debug, Serialize)]
 #[allow(non_snake_case)] // r/R is the standard propeller notation

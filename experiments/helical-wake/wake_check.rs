@@ -1,5 +1,5 @@
 // Analyse the UIUC DA4002/DA4022 propellers (SDA1075 section, measured twist)
-// with the current lifting-line model, and export the polars it used.
+// with the lifting-line model, and export the polars it used.
 // usage: wake_check <dir with sda.txt and uiuc/> <polar cache> <polar csv> <cases.csv>
 use proply_rs::{cache::PolarStore, foil::{FoilLike, NU_AIR}, lift_line::*, pchip::Pchip, simulator::*};
 use std::{cell::RefCell, rc::Rc, sync::{Arc, Mutex}};
@@ -54,13 +54,13 @@ fn main() {
         let g = rows(&format!("{geom}_geom"));
         let pt = |r: f64, j: usize| -> f64 { let r = r.clamp(g[0][0], g[g.len() - 1][0]); let i = g.iter().position(|p| p[0] >= r - 1e-9).unwrap().max(1); let w = (r - g[i - 1][0]) / (g[i][0] - g[i - 1][0]); let v = |p: &Vec<f64>| if j == 2 { p[0] * p[2].to_radians().tan() } else { p[1] }; v(&g[i - 1]) * (1.0 - w) + v(&g[i]) * w };
         let m = 24;
-        let x: Vec<f64> = (0..m).map(|i| 0.2 + 0.8 * (i as f64 + 0.5) / m as f64).collect();
+        let x: Vec<f64> = (0..m).map(|i| 0.2 + 0.8 * i as f64 / (m - 1) as f64).collect();
         let fs: Vec<FoilSimulator<Sda>> = x.iter().map(|&x| { let mut f = sda.clone(); f.c = pt(x, 1) * rad; FoilSimulator::new(Rc::new(RefCell::new(f)), store.clone()) }).collect();
         let refs: Vec<&FoilSimulator<Sda>> = fs.iter().collect();
-        let infl = influence(&x.iter().map(|x| x * rad).collect::<Vec<_>>(), nb);
+        let rings = annuli(&x.iter().map(|x| x * rad).collect::<Vec<_>>(), nb);
         let n = rpm / 60.0; let om = n * 2.0 * std::f64::consts::PI;
         let run = |trim: f64| { let st: Vec<Station> = x.iter().map(|&x| Station { r: x * rad, c: pt(x, 1) * rad, alpha: (pt(x, 2) / x).atan() + trim.to_radians() }).collect();
-            let r = analyse_with_influence(&st, nb, om, j * n * 2.0 * rad, &refs, &vec![0.02; m], &infl);
+            let r = analyse_annuli(&st, om, j * n * 2.0 * rad, &refs, &rings);
             (r.thrust / (1.225 * n * n * (2.0 * rad).powi(4)), r.torque * om / (1.225 * n.powi(3) * (2.0 * rad).powi(5)), r.converged) };
         // The lowest pitch that gives the measured thrust.
         let (mut lo, mut hi) = (-5.0, -5.0);

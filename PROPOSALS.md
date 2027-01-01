@@ -170,6 +170,15 @@ faults 1-3 only.
 
 ## 3. Correct the hover wake constant and add tip loss
 
+> **Update, 2027-01-01.**  3a and 3b were done together, as independent annuli
+> with Prandtl's factor on both axial and swirl induction.  Measured propellers
+> ([experiments/helical-wake](experiments/helical-wake/README.md)) show why they
+> belong together: independent annuli alone miss static power by 9%, with the
+> factor by 3.5%, against 4.1% for the old ring stack.  All of these need the
+> section drag raised by 40%, which is the subject of
+> [RESEARCH.md](RESEARCH.md).  A helical vortex wake was also tried, and was
+> worse in hover.  The text below is the original proposal.
+
 ### 3a. Constant and area
 
 A stack of rings averages to `B/(2p)` per unit circulation, the same as

@@ -1,4 +1,34 @@
 # CHANGES
+## 2027-01-01 — Independent annuli with Prandtl's tip loss
+
+### proply-rs
+
+Proposals 3a and 3b of [PROPOSALS.md](PROPOSALS.md), done together.
+
+- **The lifting line has no fitted constant.**  Each station is an annulus that
+  balances axial and angular momentum, with Prandtl's tip-loss factor on both.
+  It replaces a stack of vortex rings whose constant made the induced velocity
+  depend on the number of stations.  Thrust and torque at 24 and 40 stations are
+  now within 1% of 160.
+- **Checked against measured propellers** (UIUC, 9 in, 2-4 blades): power at the
+  measured thrust is off by 1.6% at rest and 3.2% in forward flight, against 4.9%
+  and 3.9% before.  This is with the section drag raised by 40%, which proply does
+  not do: without it every model needs about 10% too little power in forward
+  flight.  [RESEARCH.md](RESEARCH.md) sets out that question.
+- **Predicted hover thrust is higher** at the same torque: 10-18% for
+  dji_phantom3, dys_1806, dys_2814, multistar_1704 and test_prop.  This is mostly
+  the old model's excess induction going away, not a better blade.  Cruise props
+  change by -4% to +3%.
+- The flow is solved one station at a time by bracketing, so a blade has one
+  solution.  The starting guesses, and the second verification from another
+  starting point, are gone.
+
+### experiments
+
+- `helical-wake`: wake models against measured propellers, including a helical
+  vortex wake, which was worse in hover.
+- `section-drag`: rust-foil and XFOIL against measured section drag.
+
 ## 2027-01-01 — Altitude, tip Mach number and the motor's settling speed
 
 ### proply-rs

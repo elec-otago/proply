@@ -56,7 +56,7 @@ export const TABS = [
       {
         key: 'lifting_line',
         label: 'Lifting-line design loop',
-        hint: 'Coupled vortex lifting-line design (checked, the default).  Uncheck to run the blade-element momentum (BEM) loop.',
+        hint: 'Lifting-line design with tip loss (checked, the default).  Uncheck to run the blade-element momentum (BEM) loop.',
         type: 'boolean',
       },
       { key: 'radius', label: 'Radius', type: 'quantity', unit: 'mm', bareToDisplay: 1000 },
