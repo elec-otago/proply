@@ -1,12 +1,12 @@
-// proply-rs browser demo: tabbed editors for the design JSON.
+// proply-rs browser demo: parameter editors for the design JSON.
 //
 // The design parameters are one flat JSON document (the same schema the
-// CLI and the wasm parse).  The tabs edit the descriptors of three named
-// parts of that document — the propeller itself, the electric motor
-// model, and an "other" motor given directly by its operating point.
-// The composed JSON stays in the textarea (the source of truth for
-// running a design) and is persisted in localStorage, so a design
-// survives page reloads.
+// CLI and the wasm parse).  TABS groups their descriptors into named
+// cards — propeller specifications, electric motor, mechanical thickness
+// and an "other" motor given directly by its operating point.  The
+// composed JSON stays in the textarea (the source of truth for running a
+// design) and is persisted in localStorage, so a design survives page
+// reloads.
 //
 // The pure parts (TABS, composeDesign, syncForm, readForm) run anywhere
 // — node included — so the round-trip logic is testable without a
@@ -225,30 +225,26 @@ export function readForm(inputs) {
   return out;
 }
 
-/// Build the tab bar and field panels into `container` (which must be
-/// empty).  Returns the input map (key -> element) for readForm/syncForm.
+/// Build one parameter card per entry in TABS into `container` (which
+/// must be empty).  Returns the input map (key -> element) for
+/// readForm/syncForm.
 export function buildForm(container) {
-  const bar = document.createElement('div');
-  bar.className = 'tabs';
-  const panels = {};
   const inputs = {};
-
   for (const tab of TABS) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'tab-btn';
-    btn.textContent = tab.label;
-    const panel = document.createElement('div');
-    panel.className = 'tab-panel';
+    const card = document.createElement('section');
+    card.className = tab.id === 'prop' ? 'param-card param-card-wide' : 'param-card';
+    card.id = `param-card-${tab.id}`;
+    const title = document.createElement('h3');
+    title.textContent = tab.label;
     const grid = document.createElement('div');
     grid.className = 'field-grid';
     for (const field of tab.fields) {
       const label = document.createElement('label');
-      label.className = 'field';
+      label.className = 'field' + (field.type === 'boolean' ? ' field-check' : '');
       const span = document.createElement('span');
       span.textContent = field.label;
       if (field.hint) {
-        span.title = field.hint;
+        label.title = field.hint;
       }
       let input;
       if (field.type === 'select') {
@@ -273,19 +269,9 @@ export function buildForm(container) {
       label.append(span, input);
       grid.append(label);
     }
-    panel.append(grid);
-    const activate = () => {
-      for (const b of bar.children) b.classList.toggle('active', b === btn);
-      for (const p of Object.values(panels)) p.classList.toggle('active', p === panel);
-    };
-    btn.addEventListener('click', activate);
-    bar.append(btn);
-    panels[tab.id] = panel;
-    container.append(panel);
+    card.append(title, grid);
+    container.append(card);
   }
-  container.prepend(bar);
-  bar.firstChild.classList.add('active');
-  panels[TABS[0].id].classList.add('active');
   return inputs;
 }
 

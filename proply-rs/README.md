@@ -130,11 +130,16 @@ python3 -m http.server -d proply-rs/web 8000
 # then open http://localhost:8000/
 ```
 
-The demo page edits the same JSON design parameters as the CLI's
-`--param` file.  "Plate polars" (checked by default) uses the analytic
-flat-plate model for a quick run; unchecking it computes real XFOIL
-polars in-wasm — much slower, but the design runs in a dedicated web
-worker (`web/designer.js`), so the page stays responsive throughout.
+The demo page is a tabbed workspace (**Design**, **Results**, **3D Model**
+and **About**, the last describing the physics model and its limitations)
+editing the same JSON design parameters as the CLI's `--param` file (the
+raw JSON lives in a collapsible section on the Design tab).  "Plate
+polars" (checked by default) uses the analytic flat-plate model for a
+quick run; unchecking it computes real XFOIL polars in-wasm — much
+slower, but the design runs in a dedicated web worker (`web/designer.js`),
+so the page stays responsive throughout.  **Stop** terminates that worker
+(cancelling a run immediately); a fresh worker then re-hydrates the polar
+cache, which already holds every polar simulated before the stop.
 
 ### Deploying the demo (GitHub + Vercel)
 

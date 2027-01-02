@@ -6,12 +6,13 @@
 // polars": real XFOIL polars are computed in-wasm).
 //
 // The 3D preview (viewer.js) loads on demand: three.js and
-// occt-import-js only start downloading on the first "Show 3D preview"
-// click, not on every design.
+// occt-import-js only start downloading when the model preview runs,
+// not on every design.
 
-// The tabbed editors for the design JSON (forms.js): pure compose/sync
+// The parameter cards for the design JSON (forms.js): pure compose/sync
 // logic plus the localStorage persistence of the design parameters.
 import { buildForm, composeDesign, readForm, syncForm, loadStored, saveStored } from './forms.js';
+import { ABOUT_HTML } from './about.js';
 // The build label "yyyy-mm-dd.xx" (last commit date + per-day build
 // number), regenerated with `make build-date` — see the Makefile.
 import { BUILD } from './build.js';
@@ -19,6 +20,7 @@ import { BUILD } from './build.js';
 const $ = (id) => document.getElementById(id);
 
 $('build-line').textContent = `build ${BUILD}`;
+$('about-content').innerHTML = ABOUT_HTML;
 
 const DEFAULT_PARAMS = {
   name: 'browser_demo',
@@ -37,7 +39,7 @@ const DEFAULT_PARAMS = {
   hub_radius: '6 mm',
   hub_depth: '6 mm',
   chord_spline_n: 3,
-  // Mechanical-thickness law parameters (the Mechanical tab).
+  // Mechanical-thickness law parameters (the Mechanical card).
   mech_thickness: false,
   modulus: '3 GPa',
   deflection_fraction: 0.05,
@@ -51,12 +53,46 @@ const DEFAULT_PARAMS = {
   n: 12,
 };
 
+const APP_TABS = ['design', 'results', 'model', 'about'];
+let activeTab = 'design';
 let worker = null;
 let busyTimer = null;
-let viewer = null; // viewer.js module, imported on the first preview click
+let viewer = null; // viewer.js module, imported on the first preview load
 let latestStep = null; // STEP text of the most recent completed design
+let previewDirty = false; // latestStep not yet rendered into the 3D viewer
+let previewLoading = false;
 let designParams = null; // current design JSON (parsed); the forms compose it
 let paramsDebounce = null;
+
+function activateTab(name) {
+  if (!APP_TABS.includes(name)) return;
+  activeTab = name;
+  for (const tab of APP_TABS) {
+    const btn = $(`tabbtn-${tab}`);
+    const panel = $(`tab-${tab}`);
+    const on = tab === name;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', String(on));
+    panel.classList.toggle('active', on);
+    if (on) btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  try {
+    history.replaceState(null, '', name === 'design' ? location.pathname + location.search : `#${name}`);
+  } catch {
+    // history unavailable (e.g. sandboxed iframe): tab switch still works
+  }
+  if (name === 'model' && latestStep && previewDirty && !previewLoading) {
+    showPreview();
+  }
+}
+
+for (const btn of document.querySelectorAll('.app-tab')) {
+  btn.addEventListener('click', () => activateTab(btn.dataset.tab));
+}
+for (const btn of document.querySelectorAll('[data-goto]')) {
+  btn.addEventListener('click', () => activateTab(btn.dataset.goto));
+}
+activateTab(location.hash.slice(1));
 
 async function viewerModule() {
   if (!viewer) {
@@ -67,6 +103,7 @@ async function viewerModule() {
 
 function setStatus(text) {
   $('status-text').textContent = text;
+  $('status-text').title = '';
 }
 
 /// Show/hide the spinner.  While busy, the status line ticks with the
@@ -85,35 +122,68 @@ function setBusy(busy, label = '') {
   }
 }
 
-function boot() {
-  setStatus('loading WebAssembly (worker)…');
-  worker = new Worker('designer.js', { type: 'module' });
-  worker.onmessage = (ev) => {
+function setDesignControls({ running, ready }) {
+  $('design').disabled = !ready || running;
+  $('stop').disabled = !running;
+  $('clear-cache').disabled = running;
+}
+
+function resetPreview(noteText) {
+  $('preview').disabled = !latestStep;
+  $('download-step-3d').disabled = !latestStep;
+  $('preview').textContent = latestStep ? 'Reload 3D preview' : 'Show 3D preview';
+  const note = $('viewer-note');
+  if (note) {
+    note.textContent = noteText;
+    note.style.display = '';
+  }
+}
+
+function boot(message = 'loading WebAssembly (worker)…') {
+  setStatus(message);
+  setDesignControls({ running: false, ready: false });
+  const w = new Worker('designer.js', { type: 'module' });
+  worker = w;
+  w.onmessage = (ev) => {
+    if (w !== worker) return; // a terminated worker from an earlier run
     const msg = ev.data;
     if (msg.type === 'ready') {
       setStatus(`ready — cache: ${msg.hydrated} polars hydrated`);
-      $('design').disabled = false;
+      setDesignControls({ running: false, ready: true });
     } else if (msg.type === 'design-complete') {
       render(msg);
     } else if (msg.type === 'design-error') {
       setBusy(false);
       setStatus(`design failed: ${msg.message}`);
       console.error(msg.message);
-      const note = $('viewer-note');
-      if (note) {
-        note.textContent = 'Run a design to preview the propeller here.';
-        note.style.display = '';
-      }
-      $('design').disabled = false;
+      latestStep = null;
+      resetPreview('Run a design to preview the propeller here.');
+      setDesignControls({ running: false, ready: true });
     } else if (msg.type === 'cache-cleared') {
       setStatus('cache cleared — next design runs cold');
     }
   };
-  worker.onerror = (e) => {
+  w.onerror = (e) => {
+    if (w !== worker) return;
     setBusy(false);
     setStatus(`worker failed: ${e.message || e}`);
-    $('design').disabled = true;
+    setDesignControls({ running: false, ready: false });
   };
+}
+
+/// Stop the running design.  `session.design()` blocks the worker thread
+/// until it finishes, so a message cannot interrupt it: terminate the
+/// worker and boot a fresh one.  Polars already computed were persisted
+/// per sweep to IndexedDB and are re-hydrated by the new worker.
+function stopDesign() {
+  if (worker) {
+    worker.terminate();
+    worker = null;
+  }
+  setBusy(false);
+  latestStep = null;
+  resetPreview('Run a design to preview the propeller here.');
+  boot('stopped — restarting worker and reloading cached polars…');
 }
 
 function render(msg) {
@@ -122,15 +192,28 @@ function render(msg) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `${msg.name}.step`;
-  a.textContent = `download ${msg.name}.step (${msg.step.length} bytes)`;
+  a.textContent = `Download ${msg.name}.step (${(msg.step.length / 1024).toFixed(0)} kB)`;
   $('step-link').replaceChildren(a);
+
   latestStep = msg.step;
-  const note = $('viewer-note');
-  if (note) {
-    note.textContent = 'Click "Show 3D preview" to view the propeller in 3D.';
-    note.style.display = '';
+  $('metric-thrust').textContent = msg.thrust.toFixed(2);
+  $('metric-torque').textContent = msg.torque.toFixed(3);
+  $('metric-rpm').textContent = msg.rpm.toFixed(0);
+  $('metric-power').textContent = (msg.torque * msg.rpm * 2 * Math.PI / 60).toFixed(1);
+  $('results-meta').textContent =
+    `Completed in ${msg.elapsed.toFixed(1)} s · ${msg.newPolars} new polars cached (${msg.totalPolars} total)`;
+  const warning = $('warning-banner');
+  warning.classList.toggle('hidden', !msg.warning);
+  warning.textContent = msg.warning || '';
+  $('results-empty').classList.add('hidden');
+  $('results-content').classList.remove('hidden');
+
+  if (viewer) {
+    viewer.clearStep();
   }
-  $('preview').disabled = false;
+  previewDirty = true;
+  resetPreview('Click "Show 3D preview" or switch tabs to view the propeller.');
+
   setBusy(false);
   let status =
     `done in ${msg.elapsed.toFixed(1)} s — thrust ${msg.thrust.toFixed(2)} N, ` +
@@ -144,7 +227,8 @@ function render(msg) {
     $('status-text').title = msg.warning;
   }
   setStatus(status);
-  $('design').disabled = false;
+  setDesignControls({ running: false, ready: true });
+  activateTab('results');
 }
 
 function runDesign() {
@@ -153,24 +237,19 @@ function runDesign() {
     params = JSON.parse($('params').value);
   } catch (e) {
     setStatus(`invalid design JSON: ${e}`);
+    activateTab('design');
     return;
   }
   params.plate = $('plate').checked;
 
-  $('design').disabled = true;
-  $('preview').disabled = true;
+  setDesignControls({ running: true, ready: true });
   latestStep = null;
-  $('yaml').textContent = '';
-  $('step-link').replaceChildren();
+  previewDirty = true;
   if (viewer) {
     viewer.clearStep(); // the on-screen model no longer matches this run
   }
-  const note = $('viewer-note');
-  if (note) {
-    note.textContent = 'designing…';
-    note.style.display = '';
-  }
-  setBusy(true, 'designing… (worker busy; the page stays responsive)');
+  resetPreview('designing…');
+  setBusy(true, 'designing… (runs in background worker)');
   worker.postMessage({ type: 'design', params });
 }
 
@@ -180,8 +259,11 @@ function clearCache() {
 
 /// Tessellate and display the most recent design's STEP in the 3D window.
 /// The viewer module (and with it three.js + occt-import-js) is only
-/// loaded on this first explicit request.
+/// loaded on first use.
 async function showPreview() {
+  if (!latestStep || previewLoading) return;
+  previewLoading = true;
+  previewDirty = false;
   const btn = $('preview');
   btn.disabled = true;
   const note = $('viewer-note');
@@ -190,13 +272,15 @@ async function showPreview() {
   try {
     const v = await viewerModule();
     await v.showStep(latestStep, $('viewer'), note);
+    btn.textContent = 'Reload 3D preview';
   } finally {
-    btn.disabled = false;
+    previewLoading = false;
+    btn.disabled = !latestStep;
   }
 }
 
-/// The textarea is the source of truth for running a design; the tabs
-/// edit it, and hand-edits re-sync the tabs.  Every change is persisted
+/// The textarea is the source of truth for running a design; the cards
+/// edit it, and hand-edits re-sync the cards.  Every change is persisted
 /// to localStorage so a design survives reloads.
 function writeParams(params) {
   designParams = params;
@@ -215,7 +299,7 @@ function onParamsInput() {
       writeParams(JSON.parse($('params').value));
       syncForm(formInputs, designParams);
     } catch {
-      // invalid JSON in the textarea: leave the tabs and storage alone
+      // invalid JSON in the textarea: leave the cards and storage alone
       // (runDesign reports the parse error on Design)
     }
   }, 300);
@@ -227,6 +311,21 @@ syncForm(formInputs, designParams);
 $('design-forms').addEventListener('input', onFormInput);
 $('params').addEventListener('input', onParamsInput);
 $('design').addEventListener('click', runDesign);
+$('stop').addEventListener('click', stopDesign);
 $('clear-cache').addEventListener('click', clearCache);
 $('preview').addEventListener('click', showPreview);
+$('download-step-3d').addEventListener('click', () => {
+  const a = document.querySelector('#step-link a');
+  if (a) a.click();
+});
+$('copy-yaml').addEventListener('click', async () => {
+  const btn = $('copy-yaml');
+  try {
+    await navigator.clipboard.writeText($('yaml').textContent);
+    btn.textContent = 'Copied!';
+  } catch {
+    btn.textContent = 'Select & copy below';
+  }
+  setTimeout(() => { btn.textContent = 'Copy YAML'; }, 1600);
+});
 boot();
